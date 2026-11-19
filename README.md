@@ -1,5 +1,14 @@
 # A-Series: An A4000 / A5000 sampler emulator.
 
+
+**A4004**
+
+![A-Series in A4004 mode](docs/images/a4004.png)
+
+**A5005**
+
+![A-Series in A5005 mode](docs/images/a5005.png)
+
 ## PROJECT DESCRIPTION
 
 A-Series emulates the A4000 and A5000 samplers. It runs either A4000 or A5000 firmware on emulated SH-2 CPUs alongside models of
@@ -16,13 +25,6 @@ the A-Series' chips:
 A-Series has two modes: A4004 or A5005 which respectively emulate each device. A5005 uses slightly more CPU as it emulates 2x SH-2
 and 2x SWP30B instead of one of each for A4004.
 
-**A5005**
-
-![A-Series in A5005 mode](docs/images/a5005.png)
-
-**A4004**
-
-![A-Series in A4004 mode](docs/images/a4004.png)
 
 **The file and drive browsers**
 
