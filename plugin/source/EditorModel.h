@@ -1,0 +1,154 @@
+// The editor's side of the conversation with the firmware, as the page's editor (web/aseries_editor.js) has it: the A4000/A5000 SysEx
+// (docs/FINDINGS.md 21) - bulk dump requests to read (object list, programs, sample banks, samples), parameter changes (object
+// select + object edit) to edit, object link changes to put samples into programs or take them out - and WAV / AIFF files brought in
+// through an emulated SCSI disk and the firmware's own import (DISK, Import) driven by a key script (FINDINGS 22).
+//
+// The transfers run one after the other on the model's own thread (the page's job chain); what they learn goes into the state
+// below (guarded by `m`), and the view is told on the message thread (on_change / on_status).
+#pragma once
+
+#include <juce_core/juce_core.h>
+
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace aseries {
+
+class Processor;
+
+// ---- the tables (EditorData.inc, generated from the page's editor) ----
+struct SampleParam { int p2; const char* label; int off, size, sgn, min, max; const char* group; int note, both, bit, bits, sub, sub2; };
+struct EasyParam { int p4; const char* label; int off, min, max, note; };
+struct LabelSet { const char* const* v; int n; };
+struct ProgParam { int p2, p3, p4; const char* label; int min, max; const char* tab; int a5000, labels; const char* fmt; int pfunc; };
+struct FxCommon { int p4; const char* label; int min, max, labels; const char* fmt; };
+struct FxParamDef { const char* name; int min, max; };
+struct FxTypeDef { const char* name; int first, count; };
+
+namespace ed {
+const std::vector<SampleParam>& sample_params();
+const std::vector<EasyParam>& easy_params();
+const std::vector<ProgParam>& prog_params();
+const std::vector<FxCommon>& fx_common();
+int fx_type_count();
+const FxTypeDef& fx_type(int t);                       // (an unknown type: Through)
+const FxParamDef& fx_param(const FxTypeDef& t, int k);
+const std::vector<int>& fx_order();
+const LabelSet& label_set(int i);
+
+juce::String note_name(int k);                         // Yamaha numbering: 60 = C3
+// how a value shows: names (a choice) or text; `choices` is set when the parameter is a choice between names
+struct Show {
+    std::function<juce::String(int)> text;             // empty: the number
+    const char* const* labels = nullptr;
+    int nlabels = 0;
+};
+Show sample_show(const SampleParam& p);
+Show easy_show(const EasyParam& p);
+Show prog_show(const ProgParam& p, const std::vector<int>& fx_types);
+Show fx_common_show(const FxCommon& p);
+Show fx_show(const char* name, int min, int max);
+juce::String pfunc_name(int v, const std::vector<int>& fx_types);
+}  // namespace ed
+
+class EditorModel {
+public:
+    explicit EditorModel(Processor& p);
+    ~EditorModel();
+
+    // ---- what the editor knows of the sampler's memory (lock `m` to read) ----
+    struct Entry { std::string name; int type = 16; std::vector<uint8_t> ee; };   // ee: the 56-byte easy edit block
+    struct Program { std::string name; std::vector<Entry> entries; bool empty = false; };
+    struct Sample { std::vector<uint8_t> block; std::string wave; bool stereo = false; };   // block: 224 bytes
+    struct Bank { std::vector<uint8_t> block; uint32_t enable[3] = {}; std::vector<std::string> members; };
+    struct ProgParams { std::map<std::string, int> v; std::vector<std::vector<int>> fx; std::vector<std::vector<bool>> fx_have; };
+    struct Object { int type; std::string name; };
+    struct Zone {
+        int idx; std::string sample, bank; int orig, k0, k1, v0, v1;
+        struct { int kl, kh, vl, vh; } raw, lim;
+    };
+    struct Sel { std::string sample; int idx = -1; };
+
+    std::recursive_mutex m;
+    std::vector<Object> objects;
+    std::map<std::string, Program> programs;           // "001".."128"
+    std::map<std::string, Sample> samples;
+    std::map<std::string, Bank> banks;
+    std::map<std::string, ProgParams> pparams;
+    std::string prog;                                  // the program shown
+    Sel sel;                                           // the zone selected (sample, entry index)
+    bool a5000() const { return model_ == "0475"; }
+    int nfx() const { return a5000() ? 6 : 3; }
+
+    std::vector<Zone> zones(const std::string& prog_no);   // (lock m)
+    bool bank_enabled(const Bank* b, int p2) const;
+    static int read_param(const SampleParam& p, const std::vector<uint8_t>& block);
+    static std::string pkey(const std::vector<int>& P);
+
+    // ---- what the view asks for (message thread); each runs as a job ----
+    void read_all();
+    void select_program(const std::string& n);
+    void set_param(const Zone& z, const SampleParam& p, int v);
+    void set_easy(const std::string& prog_no, int idx, const EasyParam& e, int v);
+    void set_zone_range(const Zone& z, int kl, int kh, int vl, int vh, int orig);   // a zone dragged on the map
+    void read_program_params(const std::string& prog_no);
+    void set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size);
+    void set_fx_param(const std::string& prog_no, int e, int k, int value);
+    void set_fx_type(const std::string& prog_no, int e, int type);
+    void link(const std::string& prog_no, const std::string& name, int type, bool on);
+    void import_files(std::vector<juce::File> files, const std::string& prog_no, int key);
+    bool reading_params(const std::string& prog_no) const { return reading_pp_ == prog_no; }
+
+    std::function<void()> on_change;                   // message thread: render again
+    std::function<void(const juce::String&, bool)> on_status;   // message thread: text, busy
+    void status(const juce::String& t, bool busy);
+
+private:
+    using Bytes = std::vector<uint8_t>;
+    using Match = std::function<bool(const Bytes&)>;
+    void job(std::function<void()> fn, std::function<void(const std::string&)> on_error = {});
+    void worker();
+    void changed();
+    void midi(const Bytes& b);
+    Bytes wait_for(const Match& match, int ms);        // throws on timeout
+    std::vector<Bytes> wait_all(const std::vector<Match>& ms, int timeout_ms);   // (missing replies left empty)
+    void pump(int wait_ms);                            // reads MIDI OUT into whole SysEx messages
+    void sleep_ms(int ms);
+
+    Bytes request_bulk(const std::string& kind, const std::string& name, int tries = 2);
+    void identify();
+    void read_all_job();
+    void read_program(const std::string& n);
+    Sample& read_sample(const std::string& name, bool force = false);
+    Bank& read_bank(const std::string& name, bool force = false);
+    void load_program_objects(const std::string& n);
+    std::map<std::string, int> request_params(const std::string& prog_no, const std::vector<std::pair<std::vector<int>, bool>>& list);
+    std::vector<int> read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have);
+    void read_program_params_job(const std::string& prog_no);
+    void set_param_now(const Zone& z, const SampleParam& p, int v);
+    void set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v);
+    std::vector<std::string> import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key);
+
+    Processor& proc;
+    std::string model_ = "0474";
+    std::thread thread_;
+    std::mutex q_m_;
+    std::condition_variable q_cv_;
+    std::deque<std::function<void()>> q_;
+    bool quit_ = false, ed_on_ = false;
+    std::deque<Bytes> inbox_;                          // whole SysEx messages not yet waited for (worker thread)
+    Bytes in_buf_;
+    std::string reading_pp_;
+    juce::WaitableEvent idle_;
+    std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+};
+
+}  // namespace aseries

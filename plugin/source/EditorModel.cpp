@@ -1,0 +1,1023 @@
+#include "EditorModel.h"
+
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_events/juce_events.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <regex>
+
+#include "PluginProcessor.h"
+#include "fat_volume.hpp"
+
+namespace aseries {
+
+#include "EditorData.inc"
+
+// ==================================================================================================== the tables and value names
+namespace ed {
+
+const std::vector<SampleParam>& sample_params() { static const std::vector<SampleParam> v(std::begin(kSample), std::end(kSample)); return v; }
+const std::vector<EasyParam>& easy_params() { static const std::vector<EasyParam> v(std::begin(kEasy), std::end(kEasy)); return v; }
+const std::vector<ProgParam>& prog_params() { static const std::vector<ProgParam> v(std::begin(kProg), std::end(kProg)); return v; }
+const std::vector<FxCommon>& fx_common() { static const std::vector<FxCommon> v(std::begin(kFxCommon), std::end(kFxCommon)); return v; }
+int fx_type_count() { return int(std::size(kFxTypes)); }
+const FxTypeDef& fx_type(int t) { return t >= 0 && t < fx_type_count() ? kFxTypes[t] : kFxTypes[0]; }
+const FxParamDef& fx_param(const FxTypeDef& t, int k) { return kFxParams[t.first + k]; }
+const std::vector<int>& fx_order() { static const std::vector<int> v(std::begin(kFxOrder), std::end(kFxOrder)); return v; }
+const LabelSet& label_set(int i) { return kLabelSets[i]; }
+
+namespace {
+juce::String sgn(int v) { return v > 0 ? "+" + juce::String(v) : juce::String(v); }
+juce::String db(int v) { return sgn(v) + " dB"; }
+juce::String pan(int v) { return v == 0 ? juce::String("C") : v < 0 ? "L" + juce::String(-v) : "R" + juce::String(v); }
+juce::String ch(int v)
+{
+    if (v == -2) return "off";
+    if (v == -1) return "AUDITION";
+    if (v < 16) return "A" + juce::String(v + 1).paddedLeft('0', 2);
+    if (v == 16) return "Basic";
+    return "B" + juce::String(v - 16).paddedLeft('0', 2);
+}
+juce::String cc(int v)
+{
+    static const std::map<int, const char*> n = {{0, "off"}, {1, "ModWheel"}, {2, "BreathCtl"}, {4, "FootCtl"}, {6, "DataEntry"}, {7, "Volume"}, {10, "Pan"},
+                                                 {11, "Expression"}, {64, "Sustain"}, {66, "Sostenuto"}, {67, "SoftPedal"}, {69, "Hold2"}};
+    auto it = n.find(v);
+    return juce::String(v).paddedLeft('0', 3) + (it != n.end() ? juce::String(" ") + it->second : juce::String());
+}
+juce::String fixed1(int v) { return juce::String(v / 10.0, 1); }
+// a value table (kVT_*), with a unit unless the entry ends in a letter
+std::function<juce::String(int)> tab(const char* const* t, int n, const char* unit = "")
+{
+    return [t, n, unit](int v) {
+        if (v < 0 || v >= n) return juce::String(v);
+        juce::String s = juce::String(juce::CharPointer_UTF8(t[v]));
+        const juce::juce_wchar last = s.getLastCharacter();
+        if (*unit && !juce::CharacterFunctions::isLetter(last)) s << unit;
+        return s;
+    };
+}
+#define VT(name) kVT_##name, int(std::size(kVT_##name))
+Show labels(const char* const* l, int n) { Show s; s.labels = l; s.nlabels = n; return s; }
+Show fmt(std::function<juce::String(int)> f) { Show s; s.text = std::move(f); return s; }
+Show by_kind(const char* k)
+{
+    const std::string s = k;
+    if (s == "signed") return fmt(sgn);
+    if (s == "chName") return fmt(ch);
+    if (s == "panName") return fmt(pan);
+    if (s == "ccName") return fmt(cc);
+    if (s == "custom") return fmt([](int v) { return v < 0 ? juce::String("all") : note_name(v); });   // (LFO reset note)
+    return {};
+}
+}  // namespace
+
+juce::String note_name(int k)
+{
+    static const char* const n[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    return juce::String(n[((k % 12) + 12) % 12]) + juce::String(int(std::floor(k / 12.0)) - 2);
+}
+
+Show sample_show(const SampleParam& p)
+{
+    static const char* const porta[] = {"off", "=Pgm", "rate (fingered)", "rate (full time)", "time (fingered)", "time (full time)"};
+    static const char* const aatk[] = {"rate", "hold", "rate2"};
+    static const char* const lfow[] = {"Saw", "Triangle", "Square", "S/H"};
+    static const char* const eqt[] = {"Peak/dip", "Low shelf", "High shelf"};
+    if (p.p2 == 83) {                                  // the sample's controls: device, function, type, range
+        if (p.sub2 == 0) return fmt(cc);
+        if (p.sub2 == 1) return labels(kSFUNC, int(std::size(kSFUNC)));
+        if (p.sub2 == 2) return labels(kCTYPE, int(std::size(kCTYPE)));
+        return fmt(sgn);
+    }
+    switch (p.p2) {
+    case 3: return fmt(ch);
+    case 4: return labels(kBEND, int(std::size(kBEND)));
+    case 12: return labels(kLOOP, int(std::size(kLOOP)));
+    case 21: return labels(kFILTER, int(std::size(kFILTER)));
+    case 34: return fmt(pan);
+    case 42: return labels(porta, 6);
+    case 48: return fmt([](int v) { return v ? juce::String(v) : juce::String("off"); });
+    case 49: return fmt(tab(VT(EQF)));
+    case 50: return fmt([](int v) { return db(v - 64); });
+    case 51: return fmt(fixed1);
+    case 69: return labels(aatk, 3);
+    case 70: return labels(lfow, 4);
+    case 79: return labels(kOUT1, int(std::size(kOUT1)));
+    case 81: return labels(kOUT2, int(std::size(kOUT2)));
+    case 85: return labels(eqt, 3);
+    case 9: case 8: case 45: return fmt(sgn);
+    default: return {};
+    }
+}
+
+Show easy_show(const EasyParam& p)
+{
+    if (p.p4 == 2) return fmt([](int v) { return v == -1 ? juce::String("=Smp") : ch(v); });
+    if (p.p4 == 16) return fmt([](int v) { return v == -1 ? juce::String("=Smp") : v ? juce::String(v) : juce::String("off"); });
+    if (p.p4 == 4) return fmt(sgn);
+    return {};
+}
+
+Show prog_show(const ProgParam& p, const std::vector<int>& fx_types)
+{
+    if (p.pfunc) return fmt([fx_types](int v) { return pfunc_name(v, fx_types); });
+    if (p.labels >= 0) return labels(kLabelSets[p.labels].v, kLabelSets[p.labels].n);
+    return by_kind(p.fmt);
+}
+
+Show fx_common_show(const FxCommon& p)
+{
+    if (p.labels >= 0) return labels(kLabelSets[p.labels].v, kLabelSets[p.labels].n);
+    return by_kind(p.fmt);
+}
+
+juce::String pfunc_name(int v, const std::vector<int>& fx_types)
+{
+    auto fx = [&](int e, int k) {
+        const FxTypeDef& t = fx_type(e < int(fx_types.size()) ? fx_types[size_t(e)] : 0);
+        juce::String s = "E" + juce::String(e + 1) + "-" + juce::String(k + 1);
+        if (k < t.count) s << ": " << fx_param(t, k).name;
+        return s;
+    };
+    static const std::map<int, const char*> fixed = {
+        {0, "off"}, {1, "Portamento rate/time"}, {2, "S/H speed"}, {3, "AD in L&R pan"}, {4, "AD in L&R level"}, {5, "Program level"},
+        {6, "E1 output level"}, {7, "E1 pan"}, {24, "E2 output level"}, {25, "E2 pan"}, {42, "E3 output level"}, {43, "E3 pan"}, {60, "E1 width"},
+        {61, "E2 width"}, {62, "E3 width"}, {63, "Program LFO depth"}, {64, "AD in L pan"}, {65, "AD in R pan"}, {66, "AD in L level"},
+        {67, "AD in R level"}, {68, "Ctrl1 range"}, {69, "Ctrl2 range"}, {70, "Ctrl3 range"}, {71, "Ctrl4 range"}, {88, "E4 output level"},
+        {89, "E4 pan"}, {90, "E4 width"}, {107, "E5 output level"}, {108, "E5 pan"}, {109, "E5 width"}, {126, "E6 output level"}, {127, "E6 pan"},
+        {128, "E6 width"}};
+    if (auto it = fixed.find(v); it != fixed.end()) return it->second;
+    if (v >= 8 && v <= 23) return fx(0, v - 8);
+    if (v >= 26 && v <= 41) return fx(1, v - 26);
+    if (v >= 44 && v <= 59) return fx(2, v - 44);
+    if (v >= 72 && v <= 87) return fx(3, v - 72);
+    if (v >= 91 && v <= 106) return fx(4, v - 91);
+    if (v >= 110 && v <= 125) return fx(5, v - 110);
+    return juce::String(v);
+}
+
+// an effect parameter's value as the sampler shows it, from its name and range
+Show fx_show(const char* cname, int min, int max)
+{
+    const std::string name = cname;
+    auto has = [&](const char* re) { return std::regex_search(name, std::regex(re)); };
+    auto bal = [](const char* a, const char* b) {
+        return fmt([a, b](int v) {
+            return v == 64 ? juce::String(a) + "=" + b : v < 64 ? juce::String(a) + juce::String(64 - v) + ">" + b : juce::String(a) + "<" + b + juce::String(v - 64);
+        });
+    };
+    static const char* const phase4[] = {"0°", "90°", "180°", "270°"};
+    static const char* const inmode[] = {"mono", "stereo"};
+    static const char* const insel[] = {"L", "R", "L&R"};
+    static const char* const pandir[] = {"L<>R", "L>>R", "L<<R", "L turn", "R turn", "L/R"};
+    static const char* const type5[] = {"S-Hall", "L-Hall", "Random", "Reverse", "Plate", "Spring"};
+    static const char* const type1[] = {"type A", "type B"};
+    static const char* const amp[] = {"off", "Stack", "Combo", "Tube"};
+    static const char* const dev[] = {"Transistor", "Vintage tube", "Distortion 1", "Distortion 2", "Fuzz"};
+    static const char* const spk[] = {"Flat", "Stack", "Combo", "Twin", "Radio", "Megaphone"};
+    static const char* const wave4[] = {"triangle", "sine", "saw up", "saw down"};
+    static const char* const wave3[] = {"triangle", "sine", "random"};
+    static const char* const vowel[] = {"a", "i", "u", "e", "o"};
+    static const char* const band[] = {"Lo", "Hi", "Mid", "Lo&Hi"};
+    static const char* const acc[] = {"sound4", "sound3", "sound2", "sound1", "normal", "rhythm1", "rhythm2", "rhythm3", "rhythm4"};
+    static const char* const onoff[] = {"off", "on"};
+    static const char* const wetph[] = {"normal", "inverse"};
+    static const char* const speed[] = {"slow", "fast"};
+    if (has("Dry/Wet|Mix Balance|Fln Mix") && min == 1) return bal("D", "W");
+    if (has("ER/Rev")) return bal("E", "R");
+    if (has("Low/High Balance")) return bal("L", "H");
+    if (has("^Pan[12]?$") && min == 1) return fmt([](int v) { return pan(v - 64); });
+    if (has("Feedback|FB Level|Fln FB|Mod Feedback") && !has("Time|Damp|HiDamp") && min == 1 && max == 127) return fmt([](int v) { return sgn(v - 64); });
+    if (has("Init Phase") && max == 3) return labels(phase4, 4);
+    if (has("LFOPhaseDifference")) return fmt([](int v) { return sgn((v - 64) * 3) + "°"; });
+    if (has("Modulation Phase")) return fmt([](int v) { return sgn(int(std::lround((v - 8) * 22.5))) + "°"; });
+    if (has("Frequency|Speed|Freq$") && has("LFO|Speed|Mod Speed|AM Speed") && min == 0 && max == 127) return fmt(tab(VT(HZ), " Hz"));
+    if (has("EQ.*Freq|EQ Frequency|Crossover|Peak Frequency") && max <= 60) return fmt(tab(VT(EQF)));
+    if (has("(LPF|HPF|Cutoff)( Cutoff)? ?Freq|LPF Frequency|HPF Frequency|HPF Freq|CutoffFreq") && !has("Ofst|Offset") && max <= 60)
+        return fmt([](int v) {
+            if (v >= 0 && v < int(std::size(kVT_FF))) { const juce::String s(kVT_FF[v]); return s == "thru" ? s : s + " Hz"; }
+            return juce::String(v) + " Hz";
+        });
+    if (has("Gain|PostDrive EQ|Dist EQ|Adjust") && min == 52 && max == 76) return fmt([](int v) { return db(v - 64); });
+    if (has("Output Gain") && max == 42) return fmt([](int v) { return db(v - 6); });
+    if (has("Width|Resonance|LPF Q|Noise LPF Q|^Q$") && min == 10 && max == 120) return fmt(fixed1);
+    if (has("Damp") && min == 1 && max <= 19) return fmt(fixed1);
+    if (has("Delay|Time") && max >= 1800 && max <= 14800) return fmt([](int v) { return fixed1(v) + " ms"; });
+    if (has("Reverb Time") && max == 69) return fmt(tab(VT(RT), " s"));
+    if (has("^(Width|Height|Depth)$") && max >= 37 && max <= 104) return fmt(tab(VT(DIM), " m"));
+    if (has("^Pitch$")) return fmt([](int v) { return sgn(v - 64); });
+    if (has("^Fine[12]$|^Detune$")) return fmt([](int v) { return sgn(v - 64) + " cent"; });
+    if (has("Delay Offset") && max == 139) return fmt(tab(VT(MS), " ms"));
+    if (has("Sampling FreqCtrl")) return fmt(tab(VT(SF)));
+    if (has("Threshold") && max > 90) return fmt([](int v) { return juce::String(v - 127) + " dB"; });
+    if (has("Attack") && max == 19) return fmt(tab(VT(C20), " ms"));
+    if (has("Release") && max == 15) return fmt(tab(VT(C16), " ms"));
+    if (has("Ratio") && max == 7) return fmt([](int v) { return (v >= 0 && v < 8 ? juce::String(kVT_RAT[v]) : juce::String(v)) + ":1"; });
+    if (has("Input Mode") && max == 1) return labels(inmode, 2);
+    if (has("Input Select") && max == 2) return labels(insel, 3);
+    if (has("Pan Direction")) return labels(pandir, 6);
+    if (name == "Type" && max == 5) return labels(type5, 6);
+    if (name == "Type" && max == 1) return labels(type1, 2);
+    if (has("AMP Type") && max == 3) return labels(amp, 4);
+    if (name == "Device") return labels(dev, 5);
+    if (name == "Speaker Type") return labels(spk, 6);
+    if (name == "Presence") return fmt([](int v) { return sgn(v - 10); });
+    if (name == "Over Drive" || (has("Drive") && max == 100)) return fmt([](int v) { return juce::String(v) + "%"; });
+    if (has("Wave( Type)?$") && max == 3) return labels(wave4, 4);
+    if (has("LFO Wave") && max == 2) return labels(wave3, 3);
+    if (name == "Vowel") return labels(vowel, 5);
+    if (name == "Clip Band") return labels(band, 4);
+    if (name == "Accuracy Type") return labels(acc, 9);
+    if (has("Emphasis|On/Off SW|Mute|Inverse R") && max == 1) return labels(onoff, 2);
+    if (name == "Wet Output Phase") return labels(wetph, 2);
+    if (name == "Speed Control") return labels(speed, 2);
+    return {};
+}
+#undef VT
+
+}  // namespace ed
+
+// ==================================================================================================== the protocol
+namespace {
+using Bytes = std::vector<uint8_t>;
+Bytes enc(const std::string& s, size_t n)
+{
+    Bytes b(n, 32);
+    for (size_t i = 0; i < std::min(n, s.size()); i++) b[i] = uint8_t(s[i]) & 0x7F;
+    return b;
+}
+std::string dec(const uint8_t* p, size_t n)
+{
+    std::string s;
+    for (size_t i = 0; i < n; i++) s += p[i] ? char(p[i]) : ' ';
+    return s;
+}
+std::string trim_name(std::string s)
+{
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\0')) s.pop_back();
+    return s;
+}
+std::string lower(std::string s) { for (char& c : s) c = char(std::tolower(uint8_t(c))); return s; }
+int s8(int v) { return v > 127 ? v - 256 : v; }
+uint32_t be(const Bytes& d, size_t o, int n) { uint32_t v = 0; for (int k = 0; k < n; k++) v = v * 256 + (o + size_t(k) < d.size() ? d[o + size_t(k)] : 0); return v; }
+Bytes cat(std::initializer_list<Bytes> parts) { Bytes out; for (const Bytes& p : parts) out.insert(out.end(), p.begin(), p.end()); return out; }
+
+// a bulk dump: F0 43 0n 7A {count(2) body count-bytes checksum}* F7; the first body starts "LM  0474xx" + name(16), the rest nibbles
+Bytes parse_bulk(const Bytes& m)
+{
+    size_t i = 4;
+    bool first = true;
+    Bytes nib;
+    while (i + 1 < m.size() && i < m.size() - 1) {
+        const size_t cnt = (size_t(m[i]) << 7) | m[i + 1];
+        const size_t b0 = i + 2, b1 = std::min(m.size(), b0 + cnt);
+        if (first) { first = false; for (size_t k = b0 + 26; k < b1; k++) nib.push_back(m[k]); }
+        else nib.insert(nib.end(), m.begin() + long(b0), m.begin() + long(b1));
+        i += 3 + cnt;
+    }
+    Bytes d(nib.size() / 2);
+    for (size_t k = 0; k < d.size(); k++) d[k] = uint8_t((nib[2 * k] << 4) | (nib[2 * k + 1] & 15));
+    return d;
+}
+Bytes obj_select(const std::string& name, int type) { return cat({{0xF0, 0x43, 0x10, 0x58, 0x00}, enc(name, 16), {uint8_t(type), 0xF7}}); }
+Bytes obj_edit(std::vector<int> p, uint32_t value, int size)
+{
+    p.resize(6, 0);
+    Bytes b = {0xF0, 0x43, 0x10, 0x58, 0x01};
+    for (int x : p) b.push_back(uint8_t(x));
+    for (int k = size - 1; k >= 0; k--) { const uint8_t v = uint8_t(value >> (8 * k)); b.push_back(v >> 4); b.push_back(v & 15); }
+    b.push_back(0xF7);
+    return b;
+}
+Bytes obj_link(const std::string& upper, int ut, const std::string& lower_, int lt, bool on)
+{
+    return cat({{0xF0, 0x43, 0x10, 0x58, 0x04}, enc(upper, 16), {uint8_t(ut)}, enc(lower_, 16), {uint8_t(lt), uint8_t(on ? 1 : 0), 0xF7}});
+}
+std::string prog_name(int i) { return juce::String(i).paddedLeft('0', 3).toStdString(); }
+struct Fail : std::runtime_error { using std::runtime_error::runtime_error; };
+// the machine as fast as it can go while this lives (Processor::turbo): reading memory, bringing files in
+struct Turbo {
+    Processor& p;
+    explicit Turbo(Processor& pp) : p(pp) { p.turbo(true); }
+    ~Turbo() { p.turbo(false); }
+};
+}  // namespace
+
+EditorModel::EditorModel(Processor& p) : proc(p) { thread_ = std::thread([this] { worker(); }); }
+
+EditorModel::~EditorModel()
+{
+    *alive_ = false;
+    { std::lock_guard<std::mutex> l(q_m_); quit_ = true; q_.clear(); }
+    q_cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    if (ed_on_) proc.ed_mode(false);
+}
+
+std::string EditorModel::pkey(const std::vector<int>& P)
+{
+    std::string s;
+    for (size_t i = 0; i < P.size(); i++) s += (i ? "," : "") + std::to_string(P[i]);
+    return s;
+}
+
+void EditorModel::status(const juce::String& t, bool busy)
+{
+    if (std::getenv("ASERIES_LOG") && t.isNotEmpty()) std::fprintf(stderr, "A-Series editor: %s\n", t.toRawUTF8());
+    std::weak_ptr<bool> alive = alive_;
+    juce::MessageManager::callAsync([this, alive, t, busy] { if (auto a = alive.lock(); a && *a && on_status) on_status(t, busy); });
+}
+
+void EditorModel::changed()
+{
+    std::weak_ptr<bool> alive = alive_;
+    juce::MessageManager::callAsync([this, alive] { if (auto a = alive.lock(); a && *a && on_change) on_change(); });
+}
+
+// transfers, one after the other; MIDI port A goes fast while any is under way and back to 31,250 baud 2 s after the last
+void EditorModel::job(std::function<void()> fn, std::function<void(const std::string&)> on_error)
+{
+    std::lock_guard<std::mutex> l(q_m_);
+    q_.push_back([this, fn = std::move(fn), on_error = std::move(on_error)] {
+        try {
+            if (!proc.running()) throw Fail("The sampler is not running.");
+            fn();
+        } catch (const std::exception& e) {
+            if (on_error) on_error(e.what());
+            else status(e.what(), false);
+            changed();
+        }
+    });
+    q_cv_.notify_all();
+}
+
+void EditorModel::worker()
+{
+    for (;;) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> l(q_m_);
+            const bool got = ed_on_ ? q_cv_.wait_for(l, std::chrono::seconds(2), [this] { return quit_ || !q_.empty(); })
+                                    : (q_cv_.wait(l, [this] { return quit_ || !q_.empty(); }), true);
+            if (quit_) return;
+            if (!got || q_.empty()) { l.unlock(); proc.ed_mode(false); ed_on_ = false; continue; }
+            fn = std::move(q_.front());
+            q_.pop_front();
+        }
+        if (!ed_on_ && proc.running()) { proc.ed_mode(true); ed_on_ = true; sleep_ms(60); }
+        fn();
+    }
+}
+
+void EditorModel::sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+void EditorModel::midi(const Bytes& b)
+{
+    pump(0);
+    inbox_.clear();                                    // replies nobody waits for any more
+    proc.ed_send(b);
+}
+
+void EditorModel::pump(int wait_ms)
+{
+    if (wait_ms > 0) sleep_ms(wait_ms);
+    Bytes got;
+    proc.ed_receive(got);
+    for (uint8_t v : got) {
+        if (v == 0xF0) in_buf_.assign(1, v);
+        else if (!in_buf_.empty()) {
+            if (v >= 0xF8) continue;                   // real time, anywhere
+            in_buf_.push_back(v);
+            if (v == 0xF7) { inbox_.push_back(std::move(in_buf_)); in_buf_.clear(); }
+        }
+    }
+}
+
+EditorModel::Bytes EditorModel::wait_for(const Match& match, int ms)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    for (;;) {
+        while (!inbox_.empty()) {
+            Bytes m = std::move(inbox_.front());
+            inbox_.pop_front();
+            if (match(m)) return m;                    // (others: nobody waits for them)
+        }
+        if (quit_) throw Fail("closed");
+        if (std::chrono::steady_clock::now() > end) throw Fail("no reply");
+        pump(2);
+    }
+}
+
+std::vector<EditorModel::Bytes> EditorModel::wait_all(const std::vector<Match>& ms, int timeout_ms)
+{
+    std::vector<Bytes> got(ms.size());
+    size_t left = ms.size();
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (left && !quit_) {
+        while (!inbox_.empty()) {
+            Bytes m = std::move(inbox_.front());
+            inbox_.pop_front();
+            for (size_t i = 0; i < ms.size(); i++)
+                if (got[i].empty() && ms[i](m)) { got[i] = std::move(m); left--; break; }
+        }
+        if (!left || std::chrono::steady_clock::now() > end) break;
+        pump(2);
+    }
+    return got;
+}
+
+EditorModel::Bytes EditorModel::request_bulk(const std::string& kind, const std::string& name, int tries)
+{
+    for (int t = 0; t < tries; t++) {
+        midi(cat({{0xF0, 0x43, 0x20, 0x7A}, enc("LM  " + model_ + kind, 10), enc(name, 16), {0xF7}}));
+        try {
+            const Bytes m = wait_for([&](const Bytes& m) {
+                return m.size() > 32 && m[1] == 0x43 && m[3] == 0x7A && dec(&m[14], 2) == kind && trim_name(dec(&m[16], 16)) == trim_name(name);
+            }, kind == "OL" ? 6000 : 2500);
+            return parse_bulk(m);
+        } catch (const Fail&) {
+            if (t == tries - 1) throw Fail("the sampler did not send " + kind + " " + trim_name(name));
+        }
+    }
+    return {};
+}
+
+void EditorModel::identify()
+{
+    midi({0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7});
+    try {
+        const Bytes m = wait_for([](const Bytes& m) { return m.size() > 9 && m[1] == 0x7E && m[3] == 0x06 && m[4] == 0x02; }, 1500);
+        model_ = (m[8] | (m[9] << 7)) == 0x1DB ? "0475" : "0474";
+    } catch (const Fail&) {
+        model_ = proc.is_a5000() ? "0475" : "0474";
+    }
+}
+
+// ==================================================================================================== the sampler's memory
+void EditorModel::read_all()
+{
+    job([this] {
+        Turbo t(proc);
+        const auto t0 = std::chrono::steady_clock::now();
+        read_all_job();
+        if (std::getenv("ASERIES_LOG"))
+            std::fprintf(stderr, "A-Series: the sampler's memory read in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    });
+}
+
+void EditorModel::read_all_job()
+{
+    status("Reading the sampler's memory…", true);
+    identify();
+    const Bytes d = request_bulk("OL", "Object List");
+    std::vector<Object> objs;
+    for (size_t k = 0; k + 17 <= d.size(); k += 17) objs.push_back({d[k], trim_name(dec(&d[k + 1], 16))});
+    std::vector<std::string> used;                     // programs that have something under them in the list, in their order
+    for (size_t i = 0; i < objs.size(); i++)
+        if (objs[i].type == 20 && i + 1 < objs.size() && objs[i + 1].type != 20) used.push_back(objs[i].name);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        objects = objs;
+        samples.clear(); banks.clear(); programs.clear(); pparams.clear();
+    }
+    for (const auto& n : used) read_program(n);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (int i = 1; i <= 128; i++) if (!programs.count(prog_name(i))) { Program p; p.empty = true; programs[prog_name(i)] = p; }
+        if (prog.empty()) prog = used.empty() ? "001" : used[0];
+    }
+    load_program_objects(prog);
+    status("", false);
+    changed();
+}
+
+void EditorModel::read_program(const std::string& n)
+{
+    const Bytes d = request_bulk("PG", n);
+    if (d.size() < 408) throw Fail("program " + n + ": a short dump");
+    const uint32_t count = be(d, 94, 2);
+    Program p;
+    p.name = trim_name(dec(&d[64], 8));
+    for (uint32_t k = 0; k < count && 408 + 56 * (k + 1) <= d.size(); k++) {
+        Entry e;
+        e.ee.assign(d.begin() + long(408 + 56 * k), d.begin() + long(408 + 56 * (k + 1)));
+        e.name = trim_name(dec(e.ee.data(), 16));
+        e.type = e.ee[20];
+        p.entries.push_back(std::move(e));
+    }
+    std::lock_guard<std::recursive_mutex> l(m);
+    programs[n] = std::move(p);
+}
+
+EditorModel::Sample& EditorModel::read_sample(const std::string& name, bool force)
+{
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        if (!force && samples.count(name)) return samples[name];
+    }
+    const Bytes d = request_bulk("SP", name);
+    if (d.size() < 336) throw Fail("sample " + name + ": a short dump");
+    Sample s;
+    s.block.assign(d.begin() + 112, d.begin() + 336);
+    s.wave = trim_name(dec(&d[64], 16));
+    s.stereo = d[80] != 0;
+    std::lock_guard<std::recursive_mutex> l(m);
+    return samples[name] = std::move(s);
+}
+
+EditorModel::Bank& EditorModel::read_bank(const std::string& name, bool force)
+{
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        if (!force && banks.count(name)) return banks[name];
+    }
+    const Bytes d = request_bulk("SB", name);
+    if (d.size() < 312) throw Fail("bank " + name + ": a short dump");
+    Bank b;
+    const int n = d[304];
+    for (int k = 0; k < n && 312 + 20 * k + 16 <= int(d.size()); k++) b.members.push_back(trim_name(dec(&d[size_t(312 + 20 * k)], 16)));
+    b.block.assign(d.begin() + 64, d.begin() + 288);
+    for (int i = 0; i < 3; i++) b.enable[i] = be(d, size_t(288 + 4 * i), 4);
+    const auto members = b.members;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        banks[name] = std::move(b);
+    }
+    for (const auto& s : members) read_sample(s);
+    std::lock_guard<std::recursive_mutex> l(m);
+    return banks[name];
+}
+
+void EditorModel::load_program_objects(const std::string& n)
+{
+    std::vector<Entry> es;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto it = programs.find(n);
+        if (it == programs.end()) return;
+        es = it->second.entries;
+    }
+    for (const auto& e : es) { if (e.type == 17) read_bank(e.name); else read_sample(e.name); }
+}
+
+bool EditorModel::bank_enabled(const Bank* b, int p2) const { return b && ((b->enable[p2 >> 5] >> (p2 & 31)) & 1); }
+
+int EditorModel::read_param(const SampleParam& p, const std::vector<uint8_t>& block)
+{
+    if (size_t(p.off + p.size) > block.size()) return 0;
+    if (p.bit >= 0) return (block[size_t(p.off)] >> p.bit) & 1;
+    if (p.bits >= 0) return (block[size_t(p.off)] >> p.bits) & 3;
+    const int v = int(be(block, size_t(p.off), p.size));
+    return p.sgn ? s8(v) : v;
+}
+
+namespace {
+void write_param(const SampleParam& p, std::vector<uint8_t>& block, int v)
+{
+    uint8_t* b = block.data();
+    if (p.bit >= 0) { b[p.off] = uint8_t((b[p.off] & ~(1 << p.bit)) | ((v & 1) << p.bit)); return; }
+    if (p.bits >= 0) { b[p.off] = uint8_t((b[p.off] & 0x3F) | ((v & 3) << 6)); return; }
+    uint32_t u = uint32_t(v);
+    for (int k = p.size - 1; k >= 0; k--) { b[p.off + k] = uint8_t(u & 255); u >>= 8; }
+    if (p.both >= 0) for (int k = 0; k < p.size; k++) b[p.both + k] = b[p.off + k];
+}
+}  // namespace
+
+// the zones of a program: one per sample, a bank's members each their own; the program's key / velocity limits applied
+std::vector<EditorModel::Zone> EditorModel::zones(const std::string& n)
+{
+    std::lock_guard<std::recursive_mutex> l(m);
+    std::vector<Zone> out;
+    auto pit = programs.find(n);
+    if (pit == programs.end()) return out;
+    const auto& entries = pit->second.entries;
+    for (int idx = 0; idx < int(entries.size()); idx++) {
+        const Entry& e = entries[size_t(idx)];
+        if (e.ee.size() < 56) continue;
+        auto one = [&](const std::string& sname, const std::string& bank) {
+            auto sit = samples.find(sname);
+            if (sit == samples.end()) return;
+            const Bank* b = nullptr;
+            if (!bank.empty()) { auto bit = banks.find(bank); if (bit != banks.end()) b = &bit->second; }
+            auto src = [&](int p2) -> const std::vector<uint8_t>& { return b && bank_enabled(b, p2) ? b->block : sit->second.block; };
+            Zone z;
+            z.idx = idx; z.sample = sname; z.bank = bank;
+            z.orig = src(6)[46];
+            int kh = src(10)[58], kl = s8(src(11)[59]);
+            if (kh == 128) kh = z.orig;
+            if (kl < 0) kl = z.orig;
+            const int vh = src(37)[114], vl = src(38)[115];
+            z.lim = {e.ee[31], e.ee[30], e.ee[34], e.ee[33]};
+            z.raw = {kl, kh, vl, vh};
+            z.k0 = std::max(kl, z.lim.kl); z.k1 = std::min(kh, z.lim.kh);
+            z.v0 = std::max(vl, z.lim.vl); z.v1 = std::min(vh, z.lim.vh);
+            out.push_back(z);
+        };
+        if (e.type == 17) { auto bit = banks.find(e.name); if (bit != banks.end()) for (const auto& mm : bit->second.members) one(mm, e.name); }
+        else one(e.name, "");
+    }
+    return out;
+}
+
+// ==================================================================================================== edits
+void EditorModel::select_program(const std::string& n)
+{
+    { std::lock_guard<std::recursive_mutex> l(m); prog = n; sel = {}; }
+    status("Reading program " + juce::String(n) + "…", true);
+    job([this, n] { Turbo t(proc); read_program(n); load_program_objects(n); status("", false); changed(); });
+}
+
+// a sample parameter of a zone: the bank's value when the bank overrides it, else the sample's
+void EditorModel::set_param_now(const Zone& z, const SampleParam& p, int v)
+{
+    std::string target;
+    int ttype;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        Bank* b = nullptr;
+        if (!z.bank.empty()) { auto it = banks.find(z.bank); if (it != banks.end() && bank_enabled(&it->second, p.p2)) b = &it->second; }
+        if (b) { write_param(p, b->block, v); target = z.bank; ttype = 17; }
+        else { auto it = samples.find(z.sample); if (it == samples.end()) return; write_param(p, it->second.block, v); target = z.sample; ttype = 16; }
+    }
+    const int size = p.bit >= 0 || p.bits >= 0 ? 1 : p.size;
+    const uint32_t mask = size == 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1;
+    std::vector<int> addr = {2, p.p2};
+    if (p.sub >= 0) addr.push_back(p.sub);
+    if (p.sub2 >= 0) addr.push_back(p.sub2);
+    Bytes bytes = cat({obj_select(target, ttype), obj_edit(addr, uint32_t(v) & mask, size)});
+    if (p.both >= 0) { const Bytes r = obj_edit({2, p.p2, 1}, uint32_t(v) & mask, size); bytes.insert(bytes.end(), r.begin(), r.end()); }   // the R side
+    midi(bytes);
+    sleep_ms(30);
+}
+
+void EditorModel::set_param(const Zone& z, const SampleParam& p, int v) { job([this, z, p, v] { set_param_now(z, p, v); changed(); }); }
+
+void EditorModel::set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v)
+{
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto& es = programs[prog_no].entries;
+        if (idx < 0 || idx >= int(es.size())) return;
+        es[size_t(idx)].ee[size_t(e.off)] = uint8_t(v & 255);
+    }
+    midi(cat({obj_select(prog_no, 20), obj_edit({2, idx / 100, idx % 100, e.p4, 0}, uint32_t(v) & 255, 1)}));
+    sleep_ms(30);
+}
+
+void EditorModel::set_easy(const std::string& prog_no, int idx, const EasyParam& e, int v)
+{
+    job([this, prog_no, idx, e, v] { set_easy_now(prog_no, idx, e, v); changed(); });
+}
+
+void EditorModel::set_zone_range(const Zone& z, int kl, int kh, int vl, int vh, int orig)
+{
+    job([this, z, kl, kh, vl, vh, orig] {
+        auto byP = [](int p2, int off) -> const SampleParam* {
+            for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.off == off) return &p;
+            return nullptr;
+        };
+        std::vector<std::pair<const SampleParam*, int>> edits;
+        if (kl != z.raw.kl) edits.push_back({byP(11, 59), kl});
+        if (kh != z.raw.kh) edits.push_back({byP(10, 58), kh});
+        if (vl != z.raw.vl) edits.push_back({byP(38, 115), vl});
+        if (vh != z.raw.vh) edits.push_back({byP(37, 114), vh});
+        if (orig != z.orig) edits.push_back({byP(6, 46), orig});
+        for (auto [p, v] : edits) if (p) set_param_now(z, *p, v);
+        // a program limit narrower than the new range would hide it: widen the limit to the range
+        Entry e;
+        std::string pn;
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            pn = prog;
+            const auto& es = programs[pn].entries;
+            if (z.idx >= int(es.size())) { changed(); return; }
+            e = es[size_t(z.idx)];
+        }
+        if (e.type == 16) {
+            auto ez = [](int p4) { for (const auto& x : ed::easy_params()) if (x.p4 == p4) return x; return ed::easy_params()[0]; };
+            if (e.ee[31] > kl) set_easy_now(pn, z.idx, ez(8), kl);
+            if (e.ee[30] < kh) set_easy_now(pn, z.idx, ez(7), kh);
+            if (e.ee[34] > vl) set_easy_now(pn, z.idx, ez(11), vl);
+            if (e.ee[33] < vh) set_easy_now(pn, z.idx, ez(10), vh);
+        }
+        status("", false);
+        changed();
+    });
+}
+
+// ---- program-wide settings and effects: read with parameter requests (a batch at a time), changed with object edits (P1 = 1) ----
+std::map<std::string, int> EditorModel::request_params(const std::string& prog_no, const std::vector<std::pair<std::vector<int>, bool>>& list)
+{
+    std::map<std::string, int> out;
+    for (size_t i = 0; i < list.size(); i += 12) {
+        const size_t n = std::min<size_t>(12, list.size() - i);
+        Bytes bytes = obj_select(prog_no, 20);
+        std::vector<Match> ms;
+        for (size_t j = i; j < i + n; j++) {
+            const std::vector<int> P = list[j].first;
+            const Bytes r = cat({{0xF0, 0x43, 0x30, 0x58, 0x01}, Bytes(P.begin(), P.end()), {0xF7}});
+            bytes.insert(bytes.end(), r.begin(), r.end());
+            ms.push_back([P](const Bytes& m) {
+                if (m.size() < 12 || m[1] != 0x43 || m[3] != 0x58 || m[4] != 1) return false;
+                for (size_t k = 0; k < 6; k++) if (m[5 + k] != P[k]) return false;
+                return true;
+            });
+        }
+        midi(bytes);
+        const auto got = wait_all(ms, 2500);
+        for (size_t j = 0; j < n; j++) {
+            const Bytes& m = got[j];
+            if (m.empty()) continue;
+            const size_t nb = (m.size() - 12) / 2;
+            int64_t v = 0;
+            for (size_t k = 0; k < nb; k++) v = v * 256 + ((m[11 + 2 * k] << 4) | (m[12 + 2 * k] & 15));
+            if (list[i + j].second && nb && v >= (int64_t(1) << (8 * nb - 1))) v -= int64_t(1) << (8 * nb);
+            out[pkey(list[i + j].first)] = int(v);
+        }
+    }
+    return out;
+}
+
+std::vector<int> EditorModel::read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have)
+{
+    const FxTypeDef& t = ed::fx_type(type);
+    std::vector<std::pair<std::vector<int>, bool>> list;
+    for (int k = 0; k < t.count; k++) list.push_back({{1, 21, e, 5, k, 0}, true});
+    const auto v = request_params(prog_no, list);
+    std::vector<int> out(size_t(t.count), 0);
+    if (have) have->assign(size_t(t.count), false);
+    for (int k = 0; k < t.count; k++) {
+        auto it = v.find(pkey({1, 21, e, 5, k, 0}));
+        if (it != v.end()) { out[size_t(k)] = it->second; if (have) (*have)[size_t(k)] = true; }
+    }
+    return out;
+}
+
+void EditorModel::read_program_params(const std::string& prog_no)
+{
+    if (reading_pp_ == prog_no) return;
+    reading_pp_ = prog_no;
+    job([this, prog_no] { Turbo t(proc); read_program_params_job(prog_no); reading_pp_.clear(); changed(); },
+        [this](const std::string& err) { reading_pp_.clear(); status(err, false); });
+}
+
+void EditorModel::read_program_params_job(const std::string& prog_no)
+{
+    std::vector<std::pair<std::vector<int>, bool>> list;
+    for (const auto& p : ed::prog_params())
+        if (!p.a5000 || a5000()) list.push_back({{1, p.p2, p.p3, p.p4, 0, 0}, p.min < 0});
+    for (int e = 0; e < nfx(); e++) {
+        list.push_back({{1, 21, e, 4, 0, 0}, false});
+        for (const auto& c : ed::fx_common()) list.push_back({{1, 21, e, c.p4, 0, 0}, c.min < 0});
+    }
+    ProgParams pp;
+    pp.v = request_params(prog_no, list);
+    for (int e = 0; e < nfx(); e++) {
+        auto it = pp.v.find(pkey({1, 21, e, 4, 0, 0}));
+        std::vector<bool> have;
+        pp.fx.push_back(read_fx_params(prog_no, e, it != pp.v.end() ? it->second : 0, &have));
+        pp.fx_have.push_back(have);
+    }
+    std::lock_guard<std::recursive_mutex> l(m);
+    pparams[prog_no] = std::move(pp);
+}
+
+void EditorModel::set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size)
+{
+    job([this, prog_no, P, value, size] {
+        { std::lock_guard<std::recursive_mutex> l(m); auto it = pparams.find(prog_no); if (it != pparams.end()) it->second.v[pkey(P)] = value; }
+        midi(cat({obj_select(prog_no, 20), obj_edit(P, uint32_t(value), size)}));
+        sleep_ms(30);
+        changed();
+    });
+}
+
+void EditorModel::set_fx_param(const std::string& prog_no, int e, int k, int value)
+{
+    job([this, prog_no, e, k, value] {
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            auto it = pparams.find(prog_no);
+            if (it != pparams.end() && e < int(it->second.fx.size()) && k < int(it->second.fx[size_t(e)].size())) {
+                it->second.fx[size_t(e)][size_t(k)] = value;
+                it->second.fx_have[size_t(e)][size_t(k)] = true;
+            }
+        }
+        midi(cat({obj_select(prog_no, 20), obj_edit({1, 21, e, 5, k, 0}, uint32_t(value), 2)}));
+        sleep_ms(30);
+    });
+}
+
+void EditorModel::set_fx_type(const std::string& prog_no, int e, int type)   // the sampler loads the type's own settings: read them back
+{
+    status("Loading effect " + juce::String(e + 1) + "…", true);
+    job([this, prog_no, e, type] {
+        midi(cat({obj_select(prog_no, 20), obj_edit({1, 21, e, 4, 0, 0}, uint32_t(type), 1)}));
+        sleep_ms(300);
+        std::vector<bool> have;
+        auto fx = read_fx_params(prog_no, e, type, &have);
+        {
+            std::lock_guard<std::recursive_mutex> l(m);
+            auto it = pparams.find(prog_no);
+            if (it != pparams.end() && e < int(it->second.fx.size())) {
+                it->second.v[pkey({1, 21, e, 4, 0, 0})] = type;
+                it->second.fx[size_t(e)] = fx;
+                it->second.fx_have[size_t(e)] = have;
+            }
+        }
+        status("", false);
+        changed();
+    });
+}
+
+void EditorModel::link(const std::string& prog_no, const std::string& name, int type, bool on)
+{
+    if (on) status("Adding " + juce::String(name) + "…", true);
+    job([this, prog_no, name, type, on] {
+        size_t before;
+        { std::lock_guard<std::recursive_mutex> l(m); before = programs[prog_no].entries.size(); }
+        midi(obj_link(prog_no, 20, name, type, on));
+        sleep_ms(250);
+        read_program(prog_no);
+        load_program_objects(prog_no);
+        size_t after;
+        { std::lock_guard<std::recursive_mutex> l(m); after = programs[prog_no].entries.size(); }
+        if (on && after == before)
+            status("The sampler did not add " + juce::String(name) + " to this program. A sample that belongs to a bank goes in with its bank.", false);
+        else status("", false);
+        changed();
+    });
+}
+
+// ==================================================================================================== WAV / AIFF in
+namespace {
+struct Audio { std::vector<std::vector<int16_t>> ch; int rate = 44100; bool loop = false; uint32_t loop0 = 0, loop1 = 0; };
+
+Audio parse_audio(const juce::File& f)
+{
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+    if (!r) throw Fail(f.getFileName().toStdString() + ": not a WAV or AIFF file");
+    if (r->lengthInSamples <= 0) throw Fail(f.getFileName().toStdString() + ": no sound in the file");
+    if (r->sampleRate > 65535) throw Fail(f.getFileName().toStdString() + ": sampling rate above 65,535 Hz");
+    // mono stays mono; two channels or more give a stereo sample from the first two (left, right)
+    const int nch = r->numChannels >= 2 ? 2 : 1;
+    const int n = int(std::min<juce::int64>(r->lengthInSamples, 1 << 28));
+    juce::AudioBuffer<float> buf(int(r->numChannels), n);
+    r->read(&buf, 0, n, 0, true, true);
+    Audio a;
+    a.rate = int(std::lround(r->sampleRate));
+    for (int c = 0; c < nch; c++) {
+        auto v = std::vector<int16_t>(size_t(n));
+        const float* s = buf.getReadPointer(c);
+        for (int i = 0; i < n; i++) v[size_t(i)] = int16_t(std::clamp(std::lround(s[i] * 32767.0), -32768L, 32767L));
+        a.ch.push_back(std::move(v));
+    }
+    const auto& md = r->metadataValues;
+    if (md.getValue("NumSampleLoops", "0").getIntValue() > 0) {
+        a.loop = true;
+        a.loop0 = uint32_t(md.getValue("Loop0Start", "0").getLargeIntValue());
+        a.loop1 = uint32_t(md.getValue("Loop0End", "0").getLargeIntValue());
+    }
+    return a;
+}
+
+void put16(Bytes& b, size_t o, uint32_t v) { b[o] = uint8_t(v); b[o + 1] = uint8_t(v >> 8); }
+void put32(Bytes& b, size_t o, uint32_t v) { for (int k = 0; k < 4; k++) b[o + size_t(k)] = uint8_t(v >> (8 * k)); }
+void tag(Bytes& b, size_t o, const char* t) { std::memcpy(&b[o], t, 4); }
+
+Bytes wav_bytes(const Audio& a)   // a 16-bit WAV (with a smpl chunk for a loop)
+{
+    const uint32_t ch = uint32_t(a.ch.size()), n = uint32_t(a.ch[0].size()), smpl = a.loop ? 68 : 0;
+    const size_t size = 44 + 2 * ch * n + (smpl ? smpl + 8 : 0);
+    Bytes b(size, 0);
+    tag(b, 0, "RIFF"); put32(b, 4, uint32_t(size - 8)); tag(b, 8, "WAVE");
+    tag(b, 12, "fmt "); put32(b, 16, 16); put16(b, 20, 1); put16(b, 22, ch); put32(b, 24, uint32_t(a.rate));
+    put32(b, 28, uint32_t(a.rate) * 2 * ch); put16(b, 32, 2 * ch); put16(b, 34, 16);
+    size_t o = 36;
+    if (smpl) {
+        tag(b, o, "smpl"); put32(b, o + 4, smpl); put32(b, o + 8 + 12, uint32_t(std::lround(1e9 / a.rate))); put32(b, o + 8 + 16, 60);
+        put32(b, o + 8 + 28, 1); put32(b, o + 8 + 44, 0); put32(b, o + 8 + 48, a.loop0); put32(b, o + 8 + 52, a.loop1);
+        o += 8 + smpl;
+    }
+    tag(b, o, "data"); put32(b, o + 4, 2 * ch * n); o += 8;
+    for (uint32_t i = 0; i < n; i++)
+        for (uint32_t c = 0; c < ch; c++, o += 2) put16(b, o, uint16_t(a.ch[c][i]));
+    return b;
+}
+
+std::string short_name(const juce::File& f, std::set<std::string>& taken)
+{
+    std::string base;
+    for (char c : f.getFileNameWithoutExtension().toUpperCase().toStdString())
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') base += c;
+    base = base.substr(0, 8);
+    if (base.empty()) base = "SAMPLE";
+    std::string n = base;
+    for (int k = 2; taken.count(lower(n)); k++) { const std::string suf = "_" + std::to_string(k); n = base.substr(0, 8 - suf.size()) + suf; }
+    taken.insert(lower(n));
+    return n;
+}
+}  // namespace
+
+void EditorModel::import_files(std::vector<juce::File> files, const std::string& prog_no, int key)
+{
+    job([this, files, prog_no, key] {
+        Turbo t(proc);
+        const auto t0 = std::chrono::steady_clock::now();
+        import_job(files, prog_no, key);
+        if (std::getenv("ASERIES_LOG"))   // (tests/vst3_host.cpp)
+            std::fprintf(stderr, "A-Series: %d file(s) brought in in %.1f s\n", int(files.size()),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        status("", false);
+        changed();
+    });
+}
+
+// Files in through an emulated disk: the firmware's own import (DISK, Import) reads them over SCSI in a moment, where SysEx would take
+// seconds per second of sound (FINDINGS 22).  The files go as 16-bit WAVs onto a FAT16 volume on a free SCSI id, a key script mounts
+// it and imports each file, and SysEx then puts the new samples into the program and maps them.  The sampler names a sample after its
+// file's 8.3 name, so the names are 8 characters.
+std::vector<std::string> EditorModel::import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key)
+{
+    struct Item { std::string name; Bytes bytes; };
+    std::vector<Item> items;
+    std::set<std::string> taken;
+    { std::lock_guard<std::recursive_mutex> l(m); for (const auto& o : objects) taken.insert(lower(o.name)); }
+    for (const auto& f : files) { Item it; it.bytes = wav_bytes(parse_audio(f)); it.name = short_name(f, taken); items.push_back(std::move(it)); }
+    status("Bringing in " + juce::String(int(items.size())) + (items.size() == 1 ? " file…" : " files…"), true);
+    const int id = proc.ed_free_id();
+    if (id < 0) throw Fail("no free SCSI id for the transfer disk (ids 2, 3, 5 and 6 are in use)");
+    // the transfer disk: FAT16, 8 MB and up
+    size_t bytes = 0;
+    for (const auto& it : items) bytes += it.bytes.size();
+    const size_t MB = 1 << 20, total = (std::max<size_t>(8 * MB, size_t(double(bytes) * 1.05) + 4 * MB) + MB - 1) / MB * MB;
+    a4000fs::SectorImage img(total / 512);
+    std::string err;
+    a4000fs::FatVolume vol;
+    if (!a4000fs::FatVolume::format(img, a4000fs::Layout::Flat, "A4K EDITOR", &err) || !vol.open(img, &err)) throw Fail("the transfer disk: " + err);
+    for (const auto& it : items)
+        if (!vol.write_file(it.name + ".WAV", it.bytes, std::time(nullptr), &err)) throw Fail("the transfer disk: " + err);
+    proc.ed_attach_disk(id, std::make_shared<std::vector<uint8_t>>(std::move(img.data)));
+    struct Off { Processor& p; ~Off() { p.ed_detach_disk(); } } off{proc};   // (only for the import: off the bus again after it)
+    sleep_ms(100);
+    // DISK, Disk page: the id, mount off and on (the firmware reads the new disk); Import page: the last drive (the transfer disk has
+    // the highest id that is mounted), the file list from its top, then each file: knob 4 IMPORT, knob 5 YES
+    std::vector<std::string> steps = {"DISK", "W400", "T:Disk:F5", "E1:-24", "W500", "E1:" + std::to_string(id), "W250", "E2:-1", "W700", "E2:1",
+                                      "W1500", "T:Import:F6", "W400", "E1:8", "W500", "E3:-40", "W600", "U:ImportLabel:E3:1", "W250"};
+    for (size_t i = 0; i < items.size(); i++) {
+        if (i) { steps.push_back("E3:1"); steps.push_back("W250"); }
+        steps.push_back("KNOB4");
+        steps.push_back("C:ImportFile:KNOB5:3000");
+        steps.push_back("W300");
+        steps.push_back("D:1500");                     // the import reads the file: until the disk has been quiet for 1.5 s
+    }
+    steps.push_back("PLAY");
+    steps.push_back("W400");
+    proc.ed_keys(steps);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(30000 + 8000 * int(items.size()) + int(bytes / 100));   // (10 s a MB at the most)
+    std::string fail;
+    int st;
+    while ((st = proc.ed_keys_state(fail)) == 0) {
+        if (quit_) throw Fail("closed");
+        if (std::chrono::steady_clock::now() > end) throw Fail("the sampler's import did not finish");
+        sleep_ms(20);
+    }
+    if (st < 0) throw Fail(fail == "ImportFile" ? "the sampler did not ask to import a file: is the disk mounted?" : "the sampler's " + fail + " page did not come up");
+    {   // the transfer disk unmounted (it leaves the bus after this, so the sampler must not list it); a failure here is not the import's
+        proc.ed_keys({"DISK", "W400", "T:Disk:F5", "W400", "E1:-24", "W500", "E1:" + std::to_string(id), "W250", "E2:-1", "W700", "PLAY", "W400"});
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        std::string f2;
+        while (proc.ed_keys_state(f2) == 0 && std::chrono::steady_clock::now() < until && !quit_) sleep_ms(20);
+    }
+    // into the program, mapped: one file over the keyboard with its root where it was dropped, several one key each from there
+    const Bytes ol = request_bulk("OL", "Object List");
+    std::set<std::string> have;
+    for (size_t k = 0; k + 17 <= ol.size(); k += 17) have.insert(lower(trim_name(dec(&ol[k + 1], 16))));
+    std::string missing;
+    for (const auto& it : items) if (!have.count(lower(it.name))) missing += (missing.empty() ? "" : ", ") + it.name;
+    if (!missing.empty()) throw Fail("the sampler did not import " + missing + " (is it on a DISK page with a box open?)");
+    { std::lock_guard<std::recursive_mutex> l(m); for (const auto& it : items) objects.push_back({16, it.name}); }
+    for (size_t i = 0; i < items.size(); i++) {
+        const int k = std::min(127, key + int(i)), lo = items.size() == 1 ? 0 : k, hi = items.size() == 1 ? 127 : k;
+        midi(obj_link(prog_no, 20, items[i].name, 16, true));
+        sleep_ms(150);
+        midi(cat({obj_select(items[i].name, 16), obj_edit({2, 6, 0}, uint32_t(k), 1), obj_edit({2, 6, 1}, uint32_t(k), 1), obj_edit({2, 11}, uint32_t(lo), 1),
+                  obj_edit({2, 10}, uint32_t(hi), 1)}));
+        sleep_ms(60);
+    }
+    read_program(prog_no);
+    for (const auto& it : items) read_sample(it.name, true);
+    load_program_objects(prog_no);
+    std::vector<std::string> names;
+    for (const auto& it : items) names.push_back(it.name);
+    return names;
+}
+
+}  // namespace aseries
