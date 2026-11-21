@@ -31,9 +31,10 @@ INTERNAL disk are kept next to it).
 
 @COMMON@
 Licences
-  licenses/GPL-3.0.txt                 these binaries link JUCE 7 (and the VST3 one the Steinberg VST3 SDK), used under the GNU
-                                       GPL v3, so they are distributed under the GPL v3; SOURCE.txt says where their source is
-  licenses/A-Series-BSD-3-Clause.txt   A-Series' own code
+  licenses/GPL-3.0.txt                 A-Series' licence, the GNU GPLv3 (it is also JUCE's and the VST3 SDK's, which
+                                       these binaries link). You may copy, change and pass them on, also for money, under its
+                                       terms; SOURCE.txt says where their source is
+  NOTICE.md                            the third-party code included, and which licence below covers which part
   licenses/S-MU2000-BSD-3-Clause.txt   the SH7043 CPU and SWP30 code (S-MU2000)
   licenses/lunasvg-MIT.txt, licenses/plutovg-MIT.txt   the SVG renderer that draws the panel
   licenses/clap-juce-extensions.txt, licenses/CLAP.txt, licenses/clap-helpers.txt

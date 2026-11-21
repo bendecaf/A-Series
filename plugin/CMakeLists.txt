@@ -15,7 +15,7 @@
 #   -> <build>/plugin/ASeries_artefacts/Release/{VST3/A-Series.vst3, CLAP/A-Series.clap, AU/A-Series.component}
 #
 # JUCE: -DASERIES_JUCE_DIR=<a JUCE 7 checkout>, or it is downloaded (JUCE 7.0.12) at configure time.  JUCE is GPLv3 / commercial:
-# the plug-in binary takes JUCE's licence; the emulator's own code keeps its licence.
+# A-Series itself is GPLv3 as well (LICENSE, NOTICE.md).
 #
 # MinGW details (as RS7007's): <cstring> / <cstdlib> are included first (juce_core leaves them to platform headers MinGW does not
 # pull in), and the VST3 moduleinfo.json step is off (it runs a Windows program at build time).
@@ -40,7 +40,7 @@ else()
   FetchContent_MakeAvailable(juce)
 endif()
 
-set(ASERIES_VERSION 0.51.0)                         # (a release tag v0.52.0 sets it: .github/workflows/plugins.yml)
+set(ASERIES_VERSION 0.6.0)                          # (a release tag v0.6.1 sets it: .github/workflows/plugins.yml)
 set(ASERIES_HOMEPAGE "https://github.com/sneak-thief/A-Series" CACHE STRING "the page Settings links to (A-Series on GitHub)")
 
 juce_add_plugin(ASeries

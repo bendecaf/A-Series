@@ -1,4 +1,4 @@
-# A4000 emulator: S-MU2000's SH7043A core (third_party/s-mu2000, BSD-3-Clause) + the A4000 board.
+# A4000 emulator (GNU GPLv3: LICENSE, NOTICE.md): S-MU2000's SH7043A core (third_party/s-mu2000, BSD-3-Clause) + the A4000 board.
 #   cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
 #   build/aseries_boot <firmware.pgm | decoded.bin> --seconds 2
 cmake_minimum_required(VERSION 3.16)

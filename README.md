@@ -83,11 +83,14 @@ options, the panel page, how each part of the sampler is emulated, and what work
 
 ## Credits and licences
 
-A-Series' own code is under the BSD 3-Clause licence ([LICENSE](LICENSE)). Third-party parts keep their own licences:
+A-Series is free software under the GNU General Public License version 3 ([LICENSE](LICENSE)): you may use, copy, change
+and pass it on, as long as whatever you pass on stays under the GPLv3 with its full source code. The plug-ins are GPLv3
+too.
+
+Parts that came from elsewhere keep their own licences ([NOTICE.md](NOTICE.md)):
 
 - The SH-2 CPU and its peripherals come from [S-MU2000](third_party/s-mu2000) (BSD-3-Clause).
-- The LCD model, WebSocket server, MIDI ports and audio output come from the RS7007 project.
-- The plug-in is built with JUCE 7 (GPLv3), so the plug-in binaries are distributed under the GPLv3. The panel is drawn with
-  lunasvg and plutovg (MIT).
+- The LCD model, WebSocket server, MIDI ports and audio output come from the RS7007 project (GPLv3).
+- The plug-in is built with JUCE 7 (GPLv3). The panel is drawn with lunasvg and plutovg (MIT).
 
 Yamaha, A4000 and A5000 are trademarks of Yamaha Corporation. This project is not affiliated with or endorsed by Yamaha.

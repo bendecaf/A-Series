@@ -4,8 +4,8 @@
 #   Linux (x86-64): A-Series.vst3, A-Series.clap                clang on Ubuntu 24.04 (needs glibc 2.38)
 # Each is packed with its licences, README.txt and SOURCE.txt (scripts/package_plugins.sh, plugin/dist/) and kept as the run's
 # artifact A-Series-<platform>.  Start it from the Actions tab ("Plug-ins", Run workflow: tick the platforms), or push a tag v*:
-# then all three are built and the zips are attached to that tag's release (a draft is made if the tag has no release yet).
-# The tag's number (v0.50.0 -> 0.50.0) becomes the plug-in's version and the zips' names.
+# then all three are built and the zips are attached to that tag's release (made and published if the tag has none yet;
+# a draft instead when a platform failed).  The tag's number (v0.6.0 -> 0.6.0) becomes the plug-in's version and the zips' names.
 # No firmware is needed or used: the plug-ins are built and checked without it.
 name: Plug-ins
 
@@ -133,8 +133,21 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { pattern: "A-Series-*", path: zips, merge-multiple: true }
       - name: Attach to the release
+        env:
+          ALL_BUILT: ${{ needs.windows.result == 'success' && needs.macos.result == 'success' && needs.linux.result == 'success' }}
         run: |
           ls -la zips
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "A-Series ${GITHUB_REF_NAME#v}" --notes ""
+          v=${GITHUB_REF_NAME#v}
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "release $GITHUB_REF_NAME exists: the zips go onto it"
+          else
+            # none yet: published when all three platforms were built, else a draft to check first
+            cat > notes.md <<NOTES
+          A-Series $v: the A4000 / A5000 sampler emulator as a plug-in for Windows (VST3, CLAP), macOS (AU, VST3, CLAP) and Linux (VST3, CLAP).
+
+          It needs the A4000 or A5000 firmware (not included). Free software under the GNU GPLv3: the source is this repository.
+          NOTES
+            draft=--draft; [ "$ALL_BUILT" = true ] && draft=
+            gh release create "$GITHUB_REF_NAME" $draft --verify-tag --title "A-Series $v" --notes-file notes.md
+          fi
           gh release upload "$GITHUB_REF_NAME" zips/*.zip --clobber

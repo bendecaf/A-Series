@@ -78,7 +78,7 @@ if [ -n "$junk" ]; then bad "build output, clutter or secrets:"; printf '%s\n' "
 else ok "no build output, clutter or secrets"; fi
 
 # 4. what the workflow and the build need
-need="LICENSE README.md README_Technical.md docs/images/a5005.png .github/workflows/plugins.yml scripts/package_plugins.sh plugin/dist/README-common.txt plugin/dist/licenses/GPL-3.0.txt
+need="LICENSE NOTICE.md README.md README_Technical.md docs/images/a5005.png .github/workflows/plugins.yml scripts/package_plugins.sh plugin/dist/README-common.txt plugin/dist/licenses/GPL-3.0.txt
       cmake/clang-mingw-w64-x86_64.cmake third_party/s-mu2000/LICENSE"
 missing=
 for f in $need; do printf '%s\n' "$files" | grep -qx "$f" || missing="$missing $f"; done

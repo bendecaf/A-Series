@@ -22,7 +22,7 @@ esac
 for b in "${bundles[@]}"; do cp -R "$art/$b" "$dir/"; done
 
 cp plugin/dist/licenses/*.txt "$dir/licenses/"
-cp LICENSE "$dir/licenses/A-Series-BSD-3-Clause.txt"            # (the project's own code, in the binaries too)
+cp NOTICE.md "$dir/NOTICE.md"                                     # (what the licences in licenses/ cover)
 clap=$build/_deps/clap_juce_extensions-src
 cp "$clap/LICENSE.md" "$dir/licenses/clap-juce-extensions.txt"
 cp "$clap/clap-libs/clap/LICENSE" "$dir/licenses/CLAP.txt"
