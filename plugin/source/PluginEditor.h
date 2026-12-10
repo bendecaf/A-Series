@@ -77,6 +77,7 @@ private:
     juce::ToggleButton writeback{"Write the sampler's changes back into floppy image files"};
     juce::ToggleButton turbo{"Boot as fast as possible"};
     juce::ToggleButton fast_load{"Load from disks as fast as possible (the sound pauses meanwhile)"};
+    juce::ToggleButton dac_model{"Model the output DACs (the PCM1716's filter, the analogue stage and the output mutes)"};
     juce::Label multi_label{{}, "Multiple Audio Out"};
     juce::ComboBox multi;
     juce::Label multi_note;

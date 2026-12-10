@@ -119,6 +119,10 @@ public:
     static constexpr int kAuxChannels = 10;
     // Off (the default): ASSIGNABLE OUT L/R is mixed into the main pair (one stereo output to listen to).  On: it is kept apart, in aux.
     void set_aux_out(bool on);
+    // The output mutes as the board wires them (on by default): SPFMUTE, IC51 1Q = bit 8 of the word written to 0xF00000 (the SPF's
+    // MUTEI -> OPMUTE -> the PCM1716s' MUTE: their soft mute, 1024 frames each way), and RES (reset: the shunt transistors at the
+    // jacks, and the DACs' mute through the SPF).  It acts on STEREO OUT and ASSIGNABLE OUT L/R, not on the AIEB1's own outputs.
+    void set_output_mutes(bool on);
     int sounding_voices() const;            // both chips on an A5000
     int slave_sounding_voices() const;
     uint64_t audio_frames() const;          // frames rendered since reset

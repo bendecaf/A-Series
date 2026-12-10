@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "DacModel.h"
 #include "Media.h"
 
 namespace a4000 { class Board; }
@@ -42,6 +43,8 @@ struct Settings {
     bool turbo_boot = true;                            // the first 12 s of machine time as fast as possible
     bool fast_load = true;                             // while a disk is read or written, the machine runs as fast as it can (sound paused)
     bool multi_out = false;                            // Multiple Audio Out: what a new instance starts with (the last choice)
+    bool dac_model = true;                             // the output DACs modelled (DacModel.h): their filter and analogue stage
+                                                       // to the host's rate, and the board's output mutes; off: the plain resampler
     juce::StringArray floppy_lib;                      // the Floppy Manager's library: images inserted from anywhere (the browser's RECENT)
 };
 
@@ -246,6 +249,14 @@ private:
     mutable std::mutex out_m_;
 
     double host_rate_ = 44100;
+    // the output DAC model (Settings::dac_model): designed for the host's rate in prepareToPlay, run by the audio thread; the main
+    // pair and the 10 aux channels (in step) through one filter
+    static constexpr int kDacChannels = 12;
+    std::atomic<bool> dac_model_{true};
+    dacmodel::Resampler dac_;
+    const void* dac_eng_ = nullptr;                    // the engine dac_ last ran for (a new one: its history cleared)
+    bool dac_was_on_ = false;
+    std::vector<float> dac_in_;                        // the fifo, a channel after another
     std::atomic<int64_t> last_block_ms_{0};
     std::atomic<bool> keeper_quit_{false};
     std::thread keeper_;

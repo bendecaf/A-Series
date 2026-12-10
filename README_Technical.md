@@ -15,6 +15,7 @@ All the boring technical info about building, running and the emulation itself. 
     - [INTERNAL](#internal)
     - [Fast loading](#fast-loading)
     - [Multiple Audio Out](#multiple-audio-out)
+    - [The output DACs](#the-output-dacs)
     - [The project, MIDI and timing](#the-project-midi-and-timing)
 3. [The emulator with the panel in your browser](#the-emulator-with-the-panel-in-your-browser)
     - [Disks](#disks)
@@ -116,9 +117,9 @@ From the top:
 | **Displays** | The LCD's and the file browser's look: Contrast, Hue (0–90 once round the colour circle, 90–100 to white), INV and Reset. Live, saved with the project; the colours are the page's (`plugin/source/LcdLook.h`). |
 | **Machine** | A4004 or A5005 (the A4000 with the A4004's blue panel, or the A5000 with the A5005's black one; the sampler restarts), and the sample memory. |
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
-| **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [Multiple Audio Out](#multiple-audio-out). |
+| **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.6.0". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.6.1". |
 
 **New disk size:**
 
@@ -245,6 +246,25 @@ more stereo outputs beside the main one:
 - The outputs exist in the host either way. Most hosts start them disabled, so switch them on in the host's routing.
 - It is kept with the project, and as the default for new instances.
 - On the A5000, the second chip's voices reach every output too (docs/FINDINGS.md 30).
+
+### The output DACs
+
+Settings > Options > **Model the output DACs** (on by default) takes the sampler's 44.1 kHz sound to the host's rate the way its
+PCM1716 DACs and analogue output stage put it on the jacks (`plugin/source/DacModel.h`). It acts on every output, the
+Multiple Audio Out buses included, and runs at 44.1 kHz too.
+
+- **The DAC's filter:** linear phase, flat to 0.454 fs, at least 82 dB down from 0.546 fs (the datasheet: 75 dB there, 82 dB from
+  0.567 fs), with the chip's own 30/fs delay (0.68 ms at 44.1 kHz). At 48 and 96 kHz nothing above -108 dB folds back below 20 kHz;
+  the plain resampler's images reach -4.5 dB at 20 kHz (-16 dB at 15 kHz).
+- **The analogue stage:** the PCM1716's internal filter (-3 dB at 100 kHz), IC806's buffer, IC809's gain stage and the output RC:
+  -0.29 dB at 10 kHz, -0.64 dB at 15 kHz, -1.1 dB at 20 kHz.
+- **The output mutes:** SPFMUTE (IC51 1Q: bit 8 of the word the firmware writes to `0xF00000`) reaches the PCM1716s' MUTE through
+  the SPF (IC503 MUTEI -> OPMUTE): their soft mute, 1024 frames (23 ms) each way (the datasheet gives no time; that of AKM's
+  DACs assumed). RES (power-on, Reset Emulator) cuts STEREO OUT and ASSIGNABLE OUT at once through the shunt transistors
+  (TR11 / TR12) and mutes the DACs until the machine runs. The firmware raises SPFMUTE for only about 35 µs at start-up, which
+  the soft mute barely follows; the AIEB1's outputs have DACs of their own and are not muted.
+
+It takes effect at once. Off: the plain 4-point resampler and no mutes, as before.
 
 ### The project, MIDI and timing
 
@@ -473,7 +493,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.6.0` → `0.6.0`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.6.1` → `0.6.1`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):

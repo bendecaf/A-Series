@@ -154,8 +154,11 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     simm.setTooltip("The sampler restarts");
     machine.onChange = [this] { apply_now(true); };
     simm.onChange = [this] { apply_now(true); };
-    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load}) { t->setColour(juce::ToggleButton::textColourId, kText); t->onClick = [this] { apply_now(false); }; }
+    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load, &dac_model}) { t->setColour(juce::ToggleButton::textColourId, kText); t->onClick = [this] { apply_now(false); }; }
     turbo.setTooltip("The first 12 s of machine time after a restart");
+    dac_model.setTooltip("On: the sound reaches the host's rate as the unit's DACs and output stage shape it (no aliasing, a slight roll-off "
+                         "above 10 kHz, the unit's own 0.7 ms filter delay), and the outputs mute when the firmware or a reset mutes them. "
+                         "Off: a plain resampler, no mutes");
     // Multiple Audio Out: the AIEB1 board's outputs and ASSIGNABLE OUT L/R on the plug-in's outputs 2-6 (at once)
     multi.addItem("Disable", 1);
     multi.addItem("Enable", 2);
@@ -194,7 +197,7 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     for (juce::Component* c : {(juce::Component*)&size_box, (juce::Component*)&h_displays, (juce::Component*)&lcd_look, (juce::Component*)&fb_look,
                                (juce::Component*)&h_machine, (juce::Component*)&machine_label, (juce::Component*)&machine, (juce::Component*)&simm_label, (juce::Component*)&simm,
                                (juce::Component*)&h_floppy, (juce::Component*)&floppy_state, (juce::Component*)&insert, (juce::Component*)&eject, (juce::Component*)&clear_lib,
-                               (juce::Component*)&h_options, (juce::Component*)&writeback, (juce::Component*)&turbo, (juce::Component*)&fast_load,
+                               (juce::Component*)&h_options, (juce::Component*)&writeback, (juce::Component*)&turbo, (juce::Component*)&fast_load, (juce::Component*)&dac_model,
                                (juce::Component*)&multi_label, (juce::Component*)&multi, (juce::Component*)&multi_note,
                                (juce::Component*)&h_folders, (juce::Component*)&id_label, (juce::Component*)&scsi_id, (juce::Component*)&size_label, (juce::Component*)&scsi_size, (juce::Component*)&apply, (juce::Component*)&kept,
                                (juce::Component*)&internal_label, (juce::Component*)&internal_info, (juce::Component*)&backup, (juce::Component*)&renew,
@@ -226,6 +229,7 @@ void SettingsPanel::apply_now(bool restart)
     s.writeback = writeback.getToggleState();
     s.turbo_boot = turbo.getToggleState();
     s.fast_load = fast_load.getToggleState();
+    s.dac_model = dac_model.getToggleState();
     proc.set_settings(s, restart);
     if (restart) say(juce::String(a5 ? "A5005" : "A4004") + ": restarting...");
 }
@@ -247,6 +251,7 @@ void SettingsPanel::load()
     writeback.setToggleState(s.writeback, juce::dontSendNotification);
     turbo.setToggleState(s.turbo_boot, juce::dontSendNotification);
     fast_load.setToggleState(s.fast_load, juce::dontSendNotification);
+    dac_model.setToggleState(s.dac_model, juce::dontSendNotification);
     multi.setSelectedId(proc.multi_out.load() ? 2 : 1, juce::dontSendNotification);
     note.setText({}, juce::dontSendNotification);
     refresh();
@@ -329,7 +334,7 @@ void SettingsPanel::resized()
     eject.setBounds(L + 178, y, 90, rh);
     clear_lib.setBounds(L + 276, y, 120, rh); y += rh + 10;
     heading(h_options);
-    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load}) { t->setBounds(L, y, R - L, 24); y += 24; }
+    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load, &dac_model}) { t->setBounds(L, y, R - L, 24); y += 24; }
     y += 4;
     multi_label.setBounds(L, y, 156, rh);
     multi.setBounds(L + 156, y, 130, rh);

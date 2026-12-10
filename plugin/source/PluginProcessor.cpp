@@ -185,8 +185,10 @@ void Processor::load_settings()
     s.turbo_boot = pf.getBoolValue("turbo_boot", true);
     s.fast_load = pf.getBoolValue("fast_load", true);
     s.multi_out = pf.getBoolValue("multi_out", false);
+    s.dac_model = pf.getBoolValue("dac_model", true);
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
+    dac_model_ = s.dac_model;
     std::lock_guard<std::mutex> l(settings_m_);
     settings_ = s;
 }
@@ -206,6 +208,7 @@ void Processor::save_settings()
     pf.setValue("turbo_boot", s.turbo_boot);
     pf.setValue("fast_load", s.fast_load);
     pf.setValue("multi_out", s.multi_out);
+    pf.setValue("dac_model", s.dac_model);
     pf.setValue("floppy_library", s.floppy_lib.joinIntoString("\n"));
     pf.saveIfNeeded();
 }
@@ -224,6 +227,7 @@ void Processor::set_settings(const Settings& s, bool reboot)
         old = settings_;
         settings_ = s;
     }
+    dac_model_ = s.dac_model;                          // (the audio thread switches at its next block)
     save_settings();
     // the folder drive: (re)built when its folder or id changes
     if (s.scsi_folder != old.scsi_folder || s.scsi_id != old.scsi_id || s.scsi_mb != old.scsi_mb || !media_.folder != s.scsi_folder.isEmpty()) {
@@ -536,6 +540,7 @@ void Processor::floppy_back(Engine& e, bool force)
 void Processor::prepareToPlay(double sampleRate, int)
 {
     host_rate_ = sampleRate > 0 ? sampleRate : 44100;
+    dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, host_rate_, kDacChannels);   // (once per rate: ~0.1 s)
 }
 
 void Processor::releaseResources() {}
@@ -622,36 +627,64 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     render_to(need);
     publish(e, false);
     floppy_back(e, false);
-    // 44.1 kHz -> the host's rate
+    // 44.1 kHz -> the host's rate: the output DAC model (DacModel.h, Settings::dac_model) or the plain 4-point resampler
     const double v = master_vol.load();
     const float gain = float(std::min(1.0, 2 * v * v));
     const int avail = int(e.fifo.size() / 2);
     std::vector<float>& ch = e.ch;
     if (ch.size() < size_t(avail)) ch.resize(size_t(avail) * 2);
-    int used = 0;
-    for (int c = 0; c < 2; c++) {
-        for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo[size_t(2 * i + c)];
-        float* out = buffer.getWritePointer(std::min(c, nch - 1));
-        used = e.interp[c].process(ratio, ch.data(), out, n, avail, 0);
-        juce::FloatVectorOperations::multiply(out, gain, n);
-    }
-    // Multiple Audio Out: the AIEB1's pairs on buses 1-4 and ASSIGNABLE OUT L/R on bus 5 (when the host has them on), resampled as
-    // the main pair; a pair the host has off goes to a scratch buffer, so its resampler stays in step.  MASTER VOLUME does not act
-    // on them (as on the unit).
     constexpr int na = a4000::Board::kAuxChannels;
     if (int(e.fifo_aux.size()) < avail * na) e.fifo_aux.resize(size_t(avail) * na, 0.0f);
     if (e.scratch.size() < size_t(n)) e.scratch.resize(size_t(n));
-    for (int c = 0; c < na; c++) {
-        float* dst = nullptr;
+    // Multiple Audio Out: the AIEB1's pairs on buses 1-4 and ASSIGNABLE OUT L/R on bus 5 (when the host has them on), resampled as
+    // the main pair; a pair the host has off is computed for nothing (or into a scratch buffer), so its resampler stays in step.
+    // MASTER VOLUME does not act on them (as on the unit).
+    auto aux_dst = [&](int c) -> float* {
         const int bus = 1 + c / 2;
         if (bus < getBusCount(false) && getBus(false, bus)->isEnabled()) {
             auto ab = getBusBuffer(buffer, false, bus);
-            if (c % 2 < ab.getNumChannels()) dst = ab.getWritePointer(c % 2);
+            if (c % 2 < ab.getNumChannels()) return ab.getWritePointer(c % 2);
         }
-        for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo_aux[size_t(na * i + c)];
-        e.interp_aux[c].process(ratio, ch.data(), dst ? dst : e.scratch.data(), n, avail, 0);
-        if (dst && held) juce::FloatVectorOperations::clear(dst, n);
+        return nullptr;
+    };
+    const bool dac = dac_model_.load();
+    e.board->set_output_mutes(dac);
+    int used = 0;
+    if (dac) {
+        if (!dac_.ready() || std::fabs(dac_.ratio() - ratio) > 1e-9)   // (a host that never called prepareToPlay with this rate)
+            dac_.prepare(dacmodel::pcm1716_aseries(), a4000::Board::kSampleRate, host_rate_, kDacChannels);
+        if (!dac_was_on_ || dac_eng_ != &e) { dac_.reset(); dac_eng_ = &e; }
+        if (dac_in_.size() < size_t(avail) * kDacChannels) dac_in_.resize(size_t(avail) * kDacChannels * 2);
+        const float* in[kDacChannels];
+        float* outp[kDacChannels];
+        for (int c = 0; c < kDacChannels; c++) {
+            float* d = dac_in_.data() + size_t(c) * size_t(avail);
+            if (c < 2) for (int i = 0; i < avail; i++) d[i] = e.fifo[size_t(2 * i + c)];
+            else for (int i = 0; i < avail; i++) d[i] = e.fifo_aux[size_t(na * i + c - 2)];
+            in[c] = d;
+            outp[c] = c < 2 ? (c < nch ? buffer.getWritePointer(c) : nullptr) : aux_dst(c - 2);
+        }
+        used = dac_.process(in, avail, outp, n);
+        for (int c = 0; c < std::min(2, nch); c++) juce::FloatVectorOperations::multiply(buffer.getWritePointer(c), gain, n);
+        if (held)
+            for (int c = 0; c < na; c++) if (outp[2 + c]) juce::FloatVectorOperations::clear(outp[2 + c], n);
+        for (auto& r : e.interp) r.reset();            // (ready for a switch back)
+        for (auto& r : e.interp_aux) r.reset();
+    } else {
+        for (int c = 0; c < 2; c++) {
+            for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo[size_t(2 * i + c)];
+            float* out = buffer.getWritePointer(std::min(c, nch - 1));
+            used = e.interp[c].process(ratio, ch.data(), out, n, avail, 0);
+            juce::FloatVectorOperations::multiply(out, gain, n);
+        }
+        for (int c = 0; c < na; c++) {
+            float* dst = aux_dst(c);
+            for (int i = 0; i < avail; i++) ch[size_t(i)] = e.fifo_aux[size_t(na * i + c)];
+            e.interp_aux[c].process(ratio, ch.data(), dst ? dst : e.scratch.data(), n, avail, 0);
+            if (dst && held) juce::FloatVectorOperations::clear(dst, n);
+        }
     }
+    dac_was_on_ = dac;
     e.fifo_aux.erase(e.fifo_aux.begin(), e.fifo_aux.begin() + na * std::min(used, avail));
     if (held) buffer.clear();
     else if (au_fade_in_ > 0) {                        // back in, from where the sound starts again (the first samples are silent)

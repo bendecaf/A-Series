@@ -148,6 +148,11 @@ struct Board::Impl {
     double aux_dc_x[Board::kAuxChannels] = {}, aux_dc_y[Board::kAuxChannels] = {};
     Aieb1::Inputs aieb1_in;               // what reaches the board; the A5000's slave part filled by slave_sample()
     std::vector<int16_t> audio;           // interleaved L R, oldest first from audio_head
+    // Board::set_output_mutes: SPFMUTE (IC51 1Q: bit 8 of latch 0xF, 1 = mute) ramps the PCM1716s' soft mute (1024 frames from 0 dB
+    // to -inf and back [datasheet: soft mute, timing not given; the AKM DACs' 1024/fs assumed]); RES (Board::reset) cuts the outputs at
+    // once through the shunt transistors (TR11 / TR12) and mutes the DACs, released as the machine starts (the shunts in ~1 ms).
+    bool mutes = true;
+    double mute_dac = 0, mute_shunt = 0;  // gains, 0 = muted (power-on: RES)
     double dc_x[2] = {}, dc_y[2] = {};    // DC blocker state
     size_t audio_head = 0;
     void swp_catch_up() { swp_catch_up_to(cpu->total_cycles()); }
@@ -179,7 +184,15 @@ struct Board::Impl {
             double x[2] = {double(l >> 2), double(r >> 2)};
             // ASSIGNABLE OUT L/R (the main board's second jack pair): the chip's second DAC pair, at the main pair's level
             // (docs/FINDINGS.md 30).  Mixed into the main output unless set_aux_out keeps it apart.
-            const double asgn[2] = {double(swp.dac(2) >> 2), double(swp.dac(3) >> 2)};
+            double asgn[2] = {double(swp.dac(2) >> 2), double(swp.dac(3) >> 2)};
+            if (mutes) {                  // SPFMUTE / RES (set_output_mutes): both PCM1716s, both jack pairs; ahead of the AC coupling as on the board
+                const bool spf = (led_latch[0xF] & 0x0100) != 0;
+                mute_dac = spf ? std::max(0.0, mute_dac - 1.0 / 1024) : std::min(1.0, mute_dac + 1.0 / 1024);
+                mute_shunt += (1.0 - mute_shunt) * 0.0444;     // (RES released: tau ~0.5 ms)
+                if (mute_shunt > 0.99999) mute_shunt = 1;
+                const double g = mute_dac * mute_shunt;
+                x[0] *= g; x[1] *= g; asgn[0] *= g; asgn[1] *= g;
+            }
             if (!aux_out) { x[0] += asgn[0]; x[1] += asgn[1]; }          // (its offset goes with the main pair's, below)
             int16_t o[Board::kAuxChannels] = {};
             if (aieb1) {                  // the AIEB1: MELO 8..15 (and the A5000 slave's outputs; src/aieb1.hpp)
@@ -704,13 +717,18 @@ struct Board::Impl {
             d.w8 = [this](offs_t a, u8) { if ((a & 0xF) == 1) { enc_lo = 0; enc_hi = 0; } };
             bus.add_device(d);
         }
-        {   // 0xA80000 (3), 0xB80000 / 0xF00000 / 0x600000 (word writes): panel output latches (LEDs [?]), traced only
+        // 0xA80000 (3), 0xB80000 / 0xF00000 / 0x600000 (word writes): output latches, traced (0xB80000: the key LEDs).  0xF00000 is
+        // IC51 (SN74HC273, clock HDCNTR, /CLR = RES), its D8..D15: 1Q SPFMUTE (bit 8, the output mute: set_output_mutes), 2Q DIRCCK,
+        // 3Q DIRCLD, 4Q DITCNTR, 5Q DITCLD, 6Q DITCIN, 7Q GAINSEL, 8Q /DEND (bit 15) - the digital I/O's serial control lines.
+        {
             for (uint32_t base : {0xA80000u, 0xB80000u, 0xF00000u, 0x600000u}) {
                 mem_bus::device d;
                 d.start = base; d.end = base + 0xF;
                 d.r8 = [](offs_t) -> u8 { return 0xFF; };
                 d.w8 = [this](offs_t a, u8 v) { if (dbg_pnl) fprintf(stderr, "pnl W %06x <- %02x pc=%x\n", a, v, cpu->pc()); };
-                d.w16 = [this](offs_t a, u16 v) { led_latch[(a >> 20) & 15] = v; if (dbg_pnl) fprintf(stderr, "pnl W16 %06x <- %04x pc=%x t=%.3fms\n", a, v, cpu->pc(), cpu->total_cycles() * 1000.0 / opt.cpu_hz); };
+                d.w16 = [this](offs_t a, u16 v) {
+                    if (((a >> 20) & 15) == 0xF && ((v ^ led_latch[0xF]) & 0x0100) && mutes) swp_catch_up();   // (SPFMUTE from this frame on)
+                    led_latch[(a >> 20) & 15] = v; if (dbg_pnl) fprintf(stderr, "pnl W16 %06x <- %04x pc=%x t=%.3fms\n", a, v, cpu->pc(), cpu->total_cycles() * 1000.0 / opt.cpu_hz); };
                 bus.add_device(d);
             }
         }
@@ -752,6 +770,8 @@ struct Board::Impl {
         swp_frames = cpu->total_cycles() / opt.cpu_hz * Board::kSampleRate + cpu->total_cycles() % opt.cpu_hz * Board::kSampleRate / opt.cpu_hz;
         audio.clear(); audio_head = 0;
         dc_x[0] = dc_x[1] = dc_y[0] = dc_y[1] = 0;
+        led_latch[0xF] = 0;               // (IC51 cleared by RES)
+        mute_dac = mute_shunt = 0;        // RES: the outputs cut, the DACs muted
         for (auto &d : cfg.m_devices) d->device_reset();
         std::fill(dpm_mem.begin(), dpm_mem.end(), 0);
         master_int = slave_int = false; slave_due = 0;
@@ -1336,6 +1356,13 @@ int Board::sounding_voices() const { return p_->swp.sounding_voices() + (p_->sla
 int Board::slave_sounding_voices() const { return p_->slave ? p_->slave->swp.sounding_voices() : 0; }
 uint64_t Board::audio_frames() const { return p_->swp_frames; }
 void Board::set_aieb1(Aieb1 *board) { p_->aieb1 = board; }
+void Board::set_output_mutes(bool on)
+{
+    if (on == p_->mutes) return;
+    p_->swp_catch_up();
+    p_->mutes = on;
+    if (!on) p_->mute_dac = p_->mute_shunt = 1;
+}
 void Board::set_aux_out(bool on)
 {
     if (on == p_->aux_out) return;
