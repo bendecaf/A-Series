@@ -11,8 +11,7 @@
 
 ## PROJECT DESCRIPTION
 
-A-Series emulates the A4000 and A5000 samplers. It runs either A4000 or A5000 firmware on emulated SH-2 CPUs alongside models of
-the A-Series' chips:
+A-Series is a software emulation of the A4000 and A5000 samplers. It runs the A4000 or A5000 firmware on emulated SH-2 CPUs alongside models of the A-Series' chips:
 
 - the SWP30B tone generator;
 - the SED1335 LCD;
@@ -22,41 +21,43 @@ the A-Series' chips:
 - AIEB1 output expander;
 - settings flash.
 
-A-Series has two modes: A4004 or A5005 which respectively emulate each device. A5005 uses slightly more CPU as it emulates 2x SH-2
-and 2x SWP30B instead of one of each for A4004.
+A-Series has two modes: A4004 & A5005 which respectively emulate each device. A5005 uses slightly more CPU as it emulates 2x SWP30B instead of one for A4004.
 
+*...shameless plug: if you appreciate this emulator, [check out my music](https://involucija.bandcamp.com/album/katalit).*
 
-**The file and drive browsers**
+## The file and drive browsers
 
 <p>
   <img src="docs/images/file_browser.png" alt="The file browser" width="49%">
   <img src="docs/images/drive_browser.png" alt="The drive browser" width="49%">
 </p>
 
+In the spirit of modern floppy/drive emulators, I added a file/drive browser. 
+
 FILES lists your library folder: floppy images, zips of samples, and hard-disk and CD images. The bottom line says what a file
 becomes before you load it: a zip becomes a floppy if its files fit on one, otherwise a hard disk. DRIVES shows what is in each
 drive. When a file/drive is mounted, it will be marked with an asterisk at the beginning of the file name.
 
-**The editor**
+## The editor
 
 ![The A-Series editor](docs/images/editor.png)
 
-The EDITOR button opens the editor in a pop-up window. It communicates with the emulated sampler over MIDI with the firmware's SysEx messages. Clicking **Read memory** lists the samples, sample banks and programs. 
+NOTE: this editor has similar limitations to other A-Series sampler software editors - it's kinda slow as I didn't actually modify the firmware behaviour at all. As a compromise, the emulator "cheats" and accelerates its SYSEX transfer speed when connecting to the editor, so it's somewhat faster than the actual hardware.
 
-Pick a program
-to see its samples laid out on the keyboard, then drag zones to change their key and velocity ranges, and edit every sample
+Clicking the EDITOR button opens the editor in a pop-up window and it communicates with the emulated sampler over MIDI with the firmware's SysEx messages. Clicking **Read memory** lists the samples, sample banks and programs. 
+
+Pick a program to see its samples laid out on the keyboard, then drag zones to change their key and velocity ranges and edit every sample
 parameter and the program's settings and effects. 
 
-Drop WAV or AIFF files onto the keyboard map to bring them in: the editor puts
-them on a small transfer disk, presses the sampler's own DISK > Import keys for you, and removes the disk again when it is done.
+Drop WAV or AIFF files onto the keyboard map to bring them in: the editor puts them on a small transfer disk, presses the sampler's own DISK > Import keys for you, and removes the disk again when it is done.
 
 ## What you need
 
 The sampler's firmware, which is not included: `0475mst1.pgm` for the A4000, plus `0475slv1.pgm` for the A5000. 
 
-**Nothing of Yamaha's is in this repository or in the releases.**
+**No Yamaha code or whatnot is in this repository or in the releases.**
 
-## Ways to run it
+## Emulator versions
 
 - **Plug-in** (VST3 and CLAP on Windows and Linux; AU, VST3 and CLAP on macOS): download a zip from
   [Releases](../../releases), copy the plug-in to your plug-ins folder (the README.txt inside says where), and choose the firmware
