@@ -139,9 +139,10 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     renew.setTooltip("INTERNAL backed up into the library folder, then made again, empty, at the New disk size");
     backup.onClick = [this] { say(proc.backup_internal()); };
     renew.onClick = [this] {
+        juce::Component::SafePointer<SettingsPanel> sp(this);
         juce::AlertWindow::showAsync(juce::MessageBoxOptions().withIconType(juce::MessageBoxIconType::QuestionIcon).withTitle("New INTERNAL")
                                          .withMessage("INTERNAL is backed up into the library folder, then made again, empty.").withButton("New INTERNAL").withButton("Cancel"),
-                                     [this](int r) { if (r == 1) say(proc.new_internal()); });
+                                     [sp](int r) { if (sp && r == 1) sp->say(sp->proc.new_internal()); });
     };
     size_label.setTooltip(scsi_size.getTooltip());
     machine.addItem("A5005 (the A5000: 0475mst1.pgm + 0475slv1.pgm)", 1);
@@ -223,7 +224,9 @@ void SettingsPanel::apply_now(bool restart)
     Settings s = proc.settings();
     const bool a5 = machine.getSelectedId() == 1;
     const int mb = kSimm[juce::jlimit(0, 3, simm.getSelectedId() - 1)];
-    restart = restart && (a5 != s.a5000 || mb != s.simm);
+    const bool fw_changed = paths[0] != s.fw_folder;
+    restart = (restart && (a5 != s.a5000 || mb != s.simm)) || fw_changed;
+    s.fw_folder = paths[0];
     s.a5000 = a5;
     s.simm = mb;
     s.writeback = writeback.getToggleState();
@@ -271,11 +274,19 @@ void SettingsPanel::refresh()
 void SettingsPanel::choose(int row)
 {
     chooser = std::make_unique<juce::FileChooser>(kRowNames[row], juce::File(paths[row]));
-    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [this, row](const juce::FileChooser& c) {
+    juce::Component::SafePointer<SettingsPanel> sp(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [sp, row](const juce::FileChooser& c) {
+        if (!sp) return;
         const juce::File f = c.getResult();
         if (f == juce::File()) return;
-        paths[row] = f.getFullPathName();
-        refresh();
+        const juce::String next = f.getFullPathName();
+        const bool changed = next != sp->paths[row];
+        sp->paths[row] = next;
+        sp->refresh();
+        if (row == 0 && (changed || sp->proc.status() == Processor::Status::NeedFirmware)) {
+            sp->proc.set_settings(sp->edited(), true);
+            sp->say("restarting...");
+        }
     });
 }
 
@@ -283,10 +294,12 @@ void SettingsPanel::insert_floppy()
 {
     const Settings s = proc.settings();
     chooser = std::make_unique<juce::FileChooser>("Insert floppy image", juce::File(s.library), "*.img;*.ima;*.dsk;*.xdf;*.vfd;*.flp");
-    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this](const juce::FileChooser& c) {
+    juce::Component::SafePointer<SettingsPanel> sp(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [sp](const juce::FileChooser& c) {
+        if (!sp) return;
         const juce::File f = c.getResult();
         if (f == juce::File()) return;
-        say(proc.add_floppy(f));
+        sp->say(sp->proc.add_floppy(f));
     });
 }
 

@@ -111,12 +111,27 @@ endif()
 
 if(MINGW)
   target_compile_options(ASeries PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # Keep MingwCompat.cpp out of LTO so --wrap on libmingw32's TLS destructor registration binds reliably in both GNU ld and lld
+    set_source_files_properties(source/MingwCompat.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
+  endif()
   # one DLL with nothing beside it: libstdc++, libgcc and winpthread linked in
   foreach(t ASeries ASeries_VST3 ASeries_CLAP)
     if(TARGET ${t})
       target_link_options(${t} PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
   endforeach()
+  if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+    foreach(t ASeries_VST3 ASeries_CLAP)
+      if(TARGET ${t})
+        target_link_options(${t} PRIVATE
+          -Wl,-u,__wrap____w64_mingwthr_add_key_dtor
+          -Wl,-u,__wrap____w64_mingwthr_remove_key_dtor
+          -Wl,--wrap=___w64_mingwthr_add_key_dtor
+          -Wl,--wrap=___w64_mingwthr_remove_key_dtor)
+      endif()
+    endforeach()
+  endif()
 endif()
 target_link_libraries(ASeries
   PRIVATE a4000board aseriessvg ASeriesArt juce::juce_audio_utils
@@ -133,6 +148,13 @@ if(ASERIES_PLUGIN_TESTS)
   if(MINGW)
     target_compile_options(aseries_vst3_host PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
     target_link_options(aseries_vst3_host PRIVATE -static -static-libgcc -static-libstdc++)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      target_link_options(aseries_vst3_host PRIVATE
+        -Wl,-u,__wrap____w64_mingwthr_add_key_dtor
+        -Wl,-u,__wrap____w64_mingwthr_remove_key_dtor
+        -Wl,--wrap=___w64_mingwthr_add_key_dtor
+        -Wl,--wrap=___w64_mingwthr_remove_key_dtor)
+    endif()
   endif()
   if(ASERIES_CLAP AND UNIX AND NOT APPLE)
     # a CLAP host with only the CLAP headers: loads A-Series.clap and checks it (tests/clap_host.cpp, from RS7007's)

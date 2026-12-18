@@ -128,6 +128,7 @@ struct PanelView::Impl {
     juce::int64 repeat_at = 0;                          // the up / down keys repeat while held
 
     juce::StringArray lib_seen;                        // the floppy library the list was made with
+    juce::String shown_note;                           // last processor note already shown in the footer
     int art_model = -1;                                // the artwork shown: 1 the A5005 (black), 0 the A4004 (blue)
 
     Impl(Processor& p, PanelView& v) : proc(p), view(v)
@@ -352,15 +353,18 @@ struct PanelView::Impl {
         switch (it.act) {
         case Item::Choose: {
             auto chooser = std::make_shared<juce::FileChooser>("The library folder: floppies, zips, CD and disk images, samples", folder());
-            chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [this, chooser](const juce::FileChooser& c) {
+            juce::Component::SafePointer<PanelView> sp(&view);
+            chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [sp, chooser](const juce::FileChooser& c) {
+                if (!sp) return;
                 const juce::File d = c.getResult();
                 if (d == juce::File()) return;
-                Settings set = proc.settings();
+                auto& im = *sp->m_;
+                Settings set = im.proc.settings();
                 set.library = d.getFullPathName();
-                proc.set_settings(set, false);
-                fold_dir = d; in_recent = false; cur = top = 0;
-                refresh_list(true);
-                view.repaint();
+                im.proc.set_settings(set, false);
+                im.fold_dir = d; im.in_recent = false; im.cur = im.top = 0;
+                im.refresh_list(true);
+                sp->repaint();
             });
             return;
         }
@@ -586,8 +590,7 @@ void PanelView::timerCallback()
         dirty = true;
     }
     const juce::String n = m.proc.last_note();
-    static juce::String shown;
-    if (n.isNotEmpty() && n != shown) { shown = n; m.show(n); }
+    if (n.isNotEmpty() && n != m.shown_note) { m.shown_note = n; m.show(n); }
     if ((m.fb_down == 1 || m.fb_down == 2) && juce::Time::getMillisecondCounter() > uint32_t(m.repeat_at)) {
         m.move(m.fb_down == 1 ? -1 : 1);
         m.repeat_at = juce::Time::getMillisecondCounter() + 90;

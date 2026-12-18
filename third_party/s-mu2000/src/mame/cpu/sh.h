@@ -173,6 +173,15 @@ public:
 	void set_gpr(int i, u32 v) { m_sh2_state->r[i & 15] = v; }
 	void set_pr(u32 v) { m_sh2_state->pr = v; }
 	bool in_delay_slot() const { return m_sh2_state->m_delay != 0; }
+	// A4000 emulator: per-CPU PC hook (avoids process-global g_pc_hook so multiple Boards can coexist safely)
+	using pc_hook_fn = void (*)(void *ctx, unsigned int pc);
+	void set_pc_hook(pc_hook_fn fn, void *ctx, const unsigned char *filter = nullptr)
+	{
+		m_pc_hook = fn;
+		m_pc_hook_ctx = ctx;
+		m_pc_hook_filter = filter;
+	}
+	void set_pc_hook_filter(const unsigned char *filter) { m_pc_hook_filter = filter; }
 
 	// 移植の突き合わせ用。レジスタの状態を 1 つの値に畳む（安い方）
 	u64 regs_hash() const
@@ -502,6 +511,9 @@ public:
 
 	int m_cpu_type = 0;
 	uint32_t m_am = 0;
+	pc_hook_fn m_pc_hook = nullptr;
+	void *m_pc_hook_ctx = nullptr;
+	const unsigned char *m_pc_hook_filter = nullptr;
 
 	void sh2drc_set_options(uint32_t options);
 	void sh2drc_add_pcflush(offs_t address);
