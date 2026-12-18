@@ -265,6 +265,9 @@ void sh2_device::execute_run()
 		if (use_jit && jit_run())
 			continue;
 
+		if (m_pc_hook && (!m_pc_hook_filter || (m_sh2_state->pc < 0x400000u &&
+		    ((m_pc_hook_filter[m_sh2_state->pc >> 7] >> ((m_sh2_state->pc >> 4) & 7)) & 1))))
+			m_pc_hook(m_pc_hook_ctx, m_sh2_state->pc);
 		debugger_instruction_hook(m_sh2_state->pc);
 		if (jit_trace_on())
 			jit_trace(this);

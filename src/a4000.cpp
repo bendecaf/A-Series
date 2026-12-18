@@ -16,8 +16,6 @@
 #include "mame/sound/swp30.h"
 #include "compat/membus.h"
 
-namespace smu2000 { extern void (*g_pc_hook)(unsigned int pc); }
-
 namespace a4000 {
 
 namespace {
@@ -326,12 +324,8 @@ struct Board::Impl {
     bool pe_sda_master = true;
     bool started = false;
     unsigned logged_pages = 0;
-    std::vector<uint8_t> hook_filter;     // smu2000::g_pc_hook_filter while nothing traces every instruction
-    void update_hook_filter()
-    {
-        const bool every = !trace_pcs.empty() || prof_on || svc_on || jump_limit || slave_traces;
-        smu2000::g_pc_hook_filter = every || hook_filter.empty() ? nullptr : hook_filter.data();
-    }
+    std::vector<uint8_t> hook_filter;     // per-CPU PC hook filter while nothing traces every instruction
+    void update_hook_filter();
     bool slave_traces = false;            // (the slave's A4K_STRACEPC list is not empty)
     size_t jump_limit = 0;                // debug: record branch targets once the console has printed `jump_after` characters
     size_t jump_after = 0;
@@ -347,7 +341,6 @@ struct Board::Impl {
     uint64_t slave_due = 0; uint16_t slave_cmd = 0;   // the HLE stand-in for the slave when its firmware is not loaded
     struct Slave;
     std::unique_ptr<Slave> slave;         // A5000 with 0475slv1 loaded: the second SH7043 (IC75) and its SWP30B (IC506)
-    bool in_slave = false;                // the PC hook is called for the slave CPU
     void slave_sample();
     // 0x880000: the SPF gate array (IC11, D65636GF "SPF": two serial audio inputs, the A/D converter PCM1800 and the digital input, into a
     // FIFO read by DMA).  The REC page reads the input through it (level meter, record monitor); without it 0x170C46 waited forever for
@@ -418,11 +411,8 @@ struct Board::Impl {
     std::vector<ServiceCall> svc;
     std::deque<uint32_t> jumps;            // the most recent `jump_limit` branch targets
 
-    static Impl *g;
-
     explicit Impl(Board *b, const Options &o) : self(b), opt(o)
     {
-        g = this;
         flash.assign(kFlashSize, 0xFF);
         sram.assign(kSramSize, 0);
         dram.assign(kDramSize, 0);
@@ -493,78 +483,79 @@ struct Board::Impl {
 #else
         if (!opt.jit) setenv("SMU2000_SH2_JIT", "0", 1);
 #endif
-        smu2000::g_pc_hook = &Impl::pc_hook;
-        // the addresses pc_hook acts on (with no tracing on): the rest of the instructions skip the call (smu2000::g_pc_hook_filter)
+        // the addresses pc_hook acts on (with no tracing on): the rest of the instructions skip the call
         hook_filter.assign(0x400000 >> 7, 0);
         for (uint32_t a : {kDlyTsk, kConsoleGetc, kConsolePutc, 0x0004317Eu, 0x00042F4Au}) hook_filter[a >> 7] |= uint8_t(1u << ((a >> 4) & 7));
+        cpu->set_pc_hook(&Impl::pc_hook_thunk, this, hook_filter.data());
     }
 
     ~Impl();
 
-    static void pc_hook(unsigned pc)
+    static void pc_hook_thunk(void *ctx, unsigned pc) { static_cast<Impl *>(ctx)->pc_hook(pc); }
+    static void slave_hook_thunk(void *ctx, unsigned pc) { static_cast<Impl *>(ctx)->slave_hook(pc); }
+
+    void pc_hook(unsigned pc)
     {
-        if (!g) return;
-        if (g->in_slave) { g->slave_hook(pc); return; }
         // the kernel's idle loop reached (its branch, after the poll has run with interrupts on): stop the slice here, so that
         // run_cycles skips the wait instead of running it (see in_idle)
-        if (pc == 0x0004317E && g->opt.idle_skip && g->idle_loop != 0 && g->in_idle()) { g->cpu->abort_timeslice(); return; }
-        for (uint32_t t : g->trace_pcs)
+        if (pc == 0x0004317E && opt.idle_skip && idle_loop != 0 && in_idle()) { cpu->abort_timeslice(); return; }
+        for (uint32_t t : trace_pcs)
             if (pc == t) {
-                auto *c = g->cpu;
-                std::fprintf(stderr, "pc %08X  r0=%08X r1=%08X r4=%08X r5=%08X r6=%08X r7=%08X r8=%08X pr=%08X t=%.3f ms\n", pc, c->gpr(0), c->gpr(1), c->gpr(4), c->gpr(5), c->gpr(6), c->gpr(7), c->gpr(8), c->pr(), c->total_cycles() * 1000.0 / g->opt.cpu_hz);
+                auto *c = cpu;
+                std::fprintf(stderr, "pc %08X  r0=%08X r1=%08X r4=%08X r5=%08X r6=%08X r7=%08X r8=%08X pr=%08X t=%.3f ms\n", pc, c->gpr(0), c->gpr(1), c->gpr(4), c->gpr(5), c->gpr(6), c->gpr(7), c->gpr(8), c->pr(), c->total_cycles() * 1000.0 / opt.cpu_hz);
             }
-        if (g->prof_on) {   // A4K_PROF_CYC: weighted by machine cycles (bus waits count) instead of by instructions
+        if (prof_on) {   // A4K_PROF_CYC: weighted by machine cycles (bus waits count) instead of by instructions
             static const bool by_cycles = std::getenv("A4K_PROF_CYC") != nullptr, fine = std::getenv("A4K_PROF_FINE") != nullptr;
-            const uint64_t now = g->cpu->total_cycles();
+            const uint64_t now = cpu->total_cycles();
             if (by_cycles) {
-                const double ms = now * 1000.0 / g->opt.cpu_hz;
-                if (ms >= g->prof_from && ms < g->prof_to && g->prof_last) g->prof[g->prof_last_pc & (fine ? ~0x1u : ~0xFFu)] += now - g->prof_last;
-                g->prof_last = now; g->prof_last_pc = pc;
-            } else if ((++g->prof_tick & 63) == 0) {
-                const double ms = now * 1000.0 / g->opt.cpu_hz;
-                if (ms >= g->prof_from && ms < g->prof_to) g->prof[pc & (fine ? ~0x1u : ~0xFFu)]++;
+                const double ms = now * 1000.0 / opt.cpu_hz;
+                if (ms >= prof_from && ms < prof_to && prof_last) prof[prof_last_pc & (fine ? ~0x1u : ~0xFFu)] += now - prof_last;
+                prof_last = now; prof_last_pc = pc;
+            } else if ((++prof_tick & 63) == 0) {
+                const double ms = now * 1000.0 / opt.cpu_hz;
+                if (ms >= prof_from && ms < prof_to) prof[pc & (fine ? ~0x1u : ~0xFFu)]++;
             }
         }
-        if (pc == kDlyTsk && g->opt.fast_floppy && !g->cpu->in_delay_slot()) {
-            const uint32_t ret = g->cpu->pr();
+        if (pc == kDlyTsk && opt.fast_floppy && !cpu->in_delay_slot()) {
+            const uint32_t ret = cpu->pr();
             for (uint32_t r : kFdcSleepReturns)
-                if (ret == r) { g->cpu->set_gpr(0, 0); g->cpu->set_pc(ret); g->fdc_sleeps_skipped++; return; }
+                if (ret == r) { cpu->set_gpr(0, 0); cpu->set_pc(ret); fdc_sleeps_skipped++; return; }
         }
-        if (pc == kConsoleGetc && g->monitor_active && !g->cpu->in_delay_slot()) {
+        if (pc == kConsoleGetc && monitor_active && !cpu->in_delay_slot()) {
             // first entry from gets(): remember where getchar returns to; re-entries come from our own dly_tsk detour below
-            if (g->cpu->pr() != kConsoleGetc) g->monitor_ret = g->cpu->pr();
-            const uint64_t now = g->cpu->total_cycles();
-            if (!g->monitor_in.empty() && g->monitor_in.front().first <= now) {
-                g->cpu->set_gpr(0, u8(g->monitor_in.front().second)); g->monitor_in.erase(g->monitor_in.begin());
-                g->cpu->set_pc(g->monitor_ret);
+            if (cpu->pr() != kConsoleGetc) monitor_ret = cpu->pr();
+            const uint64_t now = cpu->total_cycles();
+            if (!monitor_in.empty() && monitor_in.front().first <= now) {
+                cpu->set_gpr(0, u8(monitor_in.front().second)); monitor_in.erase(monitor_in.begin());
+                cpu->set_pc(monitor_ret);
             } else {   // nothing due: sleep 10 ticks in the kernel (dly_tsk stub 0x412C0), then come back here
-                g->cpu->set_gpr(4, 10); g->cpu->set_pr(kConsoleGetc); g->cpu->set_pc(0x000412C0);
+                cpu->set_gpr(4, 10); cpu->set_pr(kConsoleGetc); cpu->set_pc(0x000412C0);
             }
             return;
         }
         if (pc == kConsolePutc) {
-            g->console_char();
+            console_char();
             // with the firmware's console on (DIP bit 3) the real path queues the character for the SIO task and waits; return at once instead
-            if (g->opt.console_hle && !g->cpu->in_delay_slot()) { g->cpu->set_gpr(0, 0); g->cpu->set_pc(g->cpu->pr()); }
+            if (opt.console_hle && !cpu->in_delay_slot()) { cpu->set_gpr(0, 0); cpu->set_pc(cpu->pr()); }
         }
-        if (g->svc_on && pc >= 0x40F10 && pc <= 0x412D8 && g->svc.size() < 200000) {
+        if (svc_on && pc >= 0x40F10 && pc <= 0x412D8 && svc.size() < 200000) {
             for (const auto &st : kSvcStubs)
                 if (st.addr == pc) {
                     ServiceCall c;
-                    c.cycles = g->cpu->total_cycles(); c.code = st.code;
-                    c.r4 = g->cpu->gpr(4); c.r5 = g->cpu->gpr(5); c.r6 = g->cpu->gpr(6); c.r7 = g->cpu->gpr(7); c.pr = g->cpu->pr();
-                    g->svc.push_back(c);
+                    c.cycles = cpu->total_cycles(); c.code = st.code;
+                    c.r4 = cpu->gpr(4); c.r5 = cpu->gpr(5); c.r6 = cpu->gpr(6); c.r7 = cpu->gpr(7); c.pr = cpu->pr();
+                    svc.push_back(c);
                     break;
                 }
         }
-        if (g->jump_limit && g->self->console_.size() >= g->jump_after) {
+        if (jump_limit && self->console_.size() >= jump_after) {
             bool skip = false;
-            for (const auto &r : g->jump_ignore) if (pc >= r.first && pc <= r.second) { skip = true; break; }
-            if (!skip && pc != g->last_pc + 2 && (g->jumps.empty() || g->jumps.back() != pc)) {
-                g->jumps.push_back(pc);
-                if (g->jumps.size() > g->jump_limit) g->jumps.pop_front();
+            for (const auto &r : jump_ignore) if (pc >= r.first && pc <= r.second) { skip = true; break; }
+            if (!skip && pc != last_pc + 2 && (jumps.empty() || jumps.back() != pc)) {
+                jumps.push_back(pc);
+                if (jumps.size() > jump_limit) jumps.pop_front();
             }
-            g->last_pc = pc;
+            last_pc = pc;
         }
     }
 
@@ -880,8 +871,6 @@ struct Board::Impl {
     }
 };
 
-Board::Impl *Board::Impl::g = nullptr;
-
 // ---- the A5000's slave processor ---------------------------------------------------------------------------------------
 // A second SH7043 (IC75) with its own flash (IC61/62, 0475slv1.pgm at 0x40000), DRAM (IC65/66) and SWP30B (IC506).  Its map, from the
 // slave firmware V1.50 (docs/FINDINGS.md section 16):
@@ -922,6 +911,7 @@ struct Board::Impl::Slave {
         cpu->set_program_bus(&bus);
         cpu->sci_rx_w<0>(1);
         cpu->sci_rx_w<1>(1);
+        cpu->set_pc_hook(&Impl::slave_hook_thunk, &m, nullptr);
         if (const char *e = std::getenv("A4K_STRACEPC"))
             for (const char *q = e; *q;) { char *end; const unsigned long v = std::strtoul(q, &end, 16); if (end == q) break; trace_pcs.push_back(uint32_t(v)); q = *end ? end + 1 : end; }
     }
@@ -1096,11 +1086,16 @@ void Board::Impl::slave_reset()
     slave->cpu->execute_set_input(0, 0);
     slave->tty.clear();
 }
+void Board::Impl::update_hook_filter()
+{
+    const bool every = !trace_pcs.empty() || prof_on || svc_on || jump_limit || slave_traces;
+    const uint8_t *f = every || hook_filter.empty() ? nullptr : hook_filter.data();
+    if (cpu) cpu->set_pc_hook_filter(f);
+    if (slave && slave->cpu) slave->cpu->set_pc_hook_filter(f);
+}
 void Board::Impl::slave_run_until(uint64_t t)
 {
-    in_slave = true;
     slave->run_until(t);
-    in_slave = false;
 }
 void Board::Impl::set_slave_int(bool on)
 {
@@ -1142,12 +1137,7 @@ void Board::Impl::slave_hook(unsigned pc)
             std::fprintf(stderr, "slave pc %08X  r0=%08X r1=%08X r4=%08X r5=%08X r6=%08X r7=%08X pr=%08X t=%.3f ms\n", pc, c->gpr(0), c->gpr(1), c->gpr(4), c->gpr(5), c->gpr(6), c->gpr(7), c->pr(), c->total_cycles() * 1000.0 / opt.cpu_hz);
         }
 }
-Board::Impl::~Impl()
-{
-    smu2000::g_pc_hook = nullptr;
-    smu2000::g_pc_hook_filter = nullptr;
-    g = nullptr;
-}
+Board::Impl::~Impl() = default;
 
 Board::Board(const Options &o) : p_(new Impl(this, o))
 {
@@ -1186,7 +1176,11 @@ bool Board::load_app(const std::vector<uint8_t> &image, uint32_t load) { return 
 bool Board::load_slave(const std::vector<uint8_t> &image, uint32_t load)
 {
     if (!p_->opt.a5000 || p_->started) return false;
-    if (!p_->slave) { p_->slave = std::make_unique<Impl::Slave>(*p_); p_->slave_traces = !p_->slave->trace_pcs.empty(); }
+    if (!p_->slave) {
+        p_->slave = std::make_unique<Impl::Slave>(*p_);
+        p_->slave_traces = !p_->slave->trace_pcs.empty();
+        p_->update_hook_filter();
+    }
     return boot_standin(p_->slave->flash, image, load);
 }
 bool Board::has_slave() const { return p_->slave != nullptr; }

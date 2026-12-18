@@ -37,4 +37,5 @@ RS7007's RS7000 (SWP30B) calibrations, not upstream's.  On top of it:
 * `src/mame/cpu/sh.h`: `u32 sr() const` (the interrupt mask, for skipping the kernel's idle loop).
 * `src/compat/mamecompat.h` / `compat.cpp`: `g_pc_hook_filter`, a bitmap of the 16-byte lines whose instructions call `g_pc_hook`
   (nullptr: every instruction, as before).
-
+* `src/mame/cpu/sh.h` / `sh2.cpp`: per-CPU `set_pc_hook(fn, ctx, filter)` / `set_pc_hook_filter(filter)` so multiple `a4000::Board`
+  instances (and master/slave CPUs) invoke their own hooks without sharing process-global pointers.
