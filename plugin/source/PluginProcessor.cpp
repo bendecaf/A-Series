@@ -134,6 +134,7 @@ Processor::Processor()
 
 Processor::~Processor()
 {
+    alive_->store(false, std::memory_order_release);
     keeper_quit_ = true;
     if (keeper_.joinable()) keeper_.join();
     folder_writeback_now();
@@ -301,7 +302,7 @@ void Processor::stop_engine()
         old = std::move(eng_);
     }
     if (old && old->board) {
-        floppy_back(*old, false);
+        floppy_back(*old, true, true);
         old->board->save_eeprom();
     }
 }
@@ -520,15 +521,25 @@ void Processor::publish(Engine& e, bool force)
     out_.floppy_busy = busy;
 }
 
-void Processor::floppy_back(Engine& e, bool force)
+void Processor::floppy_back(Engine& e, bool force, bool sync)
 {
     const juce::File file = e.floppy_target;
     if (file == juce::File() || !e.board->disk_dirty() || !(settings().writeback || e.floppy_made)) return;
     if (!force && e.board->fdc_control() & 0x30) return;      // still busy
     std::vector<uint8_t> data = e.board->disk_image();
     e.board->disk_clean();
-    juce::MessageManager::callAsync([this, file, data = std::move(data)] {
+    if (sync) {
         if (write_file(path_of(file), data)) note(file.getFileName() + ": written back");
+        else note("cannot write " + file.getFullPathName());
+        std::lock_guard<std::mutex> l(media_m_);
+        if (media_.floppy_file == file) media_.floppy = std::move(data);
+        return;
+    }
+    auto alive = alive_;
+    juce::MessageManager::callAsync([this, alive = std::move(alive), file, data = std::move(data)] {
+        const bool ok = write_file(path_of(file), data);
+        if (!alive->load(std::memory_order_acquire)) return;
+        if (ok) note(file.getFileName() + ": written back");
         else note("cannot write " + file.getFullPathName());
         std::lock_guard<std::mutex> l(media_m_);
         if (media_.floppy_file == file) media_.floppy = data;
@@ -569,6 +580,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     const int n = buffer.getNumSamples();
     const int nch = buffer.getNumChannels();
     buffer.clear();
+    if (n <= 0 || nch <= 0) { midi.clear(); return; }
     const int ramp = std::max(1, int(host_rate_ * 0.005));   // 5 ms each way
     // A block with no sound (the machine loading or busy elsewhere): the sound fades out from its last sample instead of stopping
     // at once, and comes back with a fade-in from where it starts again (a click each way otherwise)

@@ -183,7 +183,7 @@ private:
     void load_settings();
     void save_settings();
     void attach_media(Engine& e);
-    void floppy_back(Engine& e, bool force);           // a written floppy back into its file (thread running the machine)
+    void floppy_back(Engine& e, bool force, bool sync = false); // a written floppy back into its file (thread running the machine)
     juce::String open_made(const juce::File& f);       // open_file for a zip or another file
     void open_internal();                              // INTERNAL found (or made) and locked for this instance (boot thread)
     bool take_internal(int n);
@@ -259,6 +259,7 @@ private:
     std::vector<float> dac_in_;                        // the fifo, a channel after another
     std::atomic<int64_t> last_block_ms_{0};
     std::atomic<bool> keeper_quit_{false};
+    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::thread keeper_;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Processor)
