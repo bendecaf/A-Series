@@ -20,6 +20,7 @@ namespace aseries {
 namespace {
 constexpr double kCpuHz = 28000000.0;
 constexpr double kSlice = 0.001;                       // machine time run between two looks at the inputs (1 ms)
+constexpr int64_t kEepromFlushDelayMs = EepromSync::kDefaultDelayMs;   // ~2-2.5 s via the 500 ms keeper tick once not fast-loading
 int64_t now_ms()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -96,6 +97,7 @@ struct Processor::Engine {
     std::vector<int16_t> pcm_aux = std::vector<int16_t>(a4000::Board::kAuxChannels * 4096);
     std::vector<float> scratch;
     double last_pub_s = -1;
+    uint64_t eeprom_seen = 0;                          // Board::eeprom_writes at the last capture
     MidiParser midi_out;
     bool a5000 = false;
     juce::File floppy_target;                          // where the floppy in the drive writes back to (this thread's own copy)
@@ -320,8 +322,9 @@ void Processor::stop_engine()
     }
     if (old && old->board) {
         floppy_back(*old, true, true);
-        old->board->save_eeprom();
+        capture_eeprom(*old, true);
     }
+    flush_eeprom(true);
 }
 
 void Processor::start_boot()
@@ -440,6 +443,7 @@ void Processor::boot_main(Settings s, uint64_t gen)
         }
     }
     if (boot_abort_ || gen != gen_) return;
+    capture_eeprom(*e, false);
     while (e->board->audio_take(e->pcm.data(), 4096)) {}   // the boot's sound is not played
     {
         std::lock_guard<std::mutex> l(eng_m_);
@@ -561,6 +565,39 @@ void Processor::floppy_back(Engine& e, bool force, bool sync)
         std::lock_guard<std::mutex> l(media_m_);
         if (media_.floppy_file == file) media_.floppy = data;
     });
+}
+
+void Processor::capture_eeprom(Engine& e, bool force)
+{
+    static_assert(EepromSync::kMaxBytes == a4000::Board::kEepromSize);
+    if (!e.board) return;
+    if (!force && e.board->eeprom_busy()) return;      // wait for I2C STOP before capturing on RT/keeper slices
+    const uint64_t writes = e.board->eeprom_writes();
+    if (writes == e.eeprom_seen) return;
+    const auto& data = e.board->eeprom_data();
+    if (eeprom_sync_.capture(data.data(), data.size(), e.a5000, now_ms()))
+        e.eeprom_seen = writes;
+}
+
+void Processor::flush_eeprom(bool force)
+{
+    juce::String failed_note;
+    eeprom_sync_.flush(force, now_ms(), kEepromFlushDelayMs,
+        [&](bool is_a5000, const uint8_t* data, size_t size) {
+            const juce::File dir = settings_dir();
+            dir.createDirectory();
+            const juce::File file = dir.getChildFile(is_a5000 ? "a5000_settings.eep" : "a4000_settings.eep");
+            if (a4000::write_eeprom_file(utf8(file.getFullPathName()), data, size)) {
+                eeprom_write_failed_ = false;
+                return true;
+            }
+            if (!eeprom_write_failed_) {
+                eeprom_write_failed_ = true;
+                failed_note = "cannot write " + file.getFileName();
+            }
+            return false;
+        });
+    if (failed_note.isNotEmpty()) note(failed_note);
 }
 
 // ---------------------------------------------------------------------------------------------------- audio
@@ -709,6 +746,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     render_to(need);
     publish(e, false);
     floppy_back(e, false);
+    capture_eeprom(e, false);
     // 44.1 kHz -> the host's rate: the output DAC model (DacModel.h, Settings::dac_model) or the plain 4-point resampler
     const double v = master_vol.load();
     const float gain = float(std::min(1.0, 2 * v * v));
@@ -814,6 +852,7 @@ void Processor::keeper_main()
                 while (now_ms() - t0 < 8 && fast_now(*eng_)) run_slice(*eng_, 0.006, nullptr, nullptr);   // (8 ms at a time: the lock is let go)
                 publish(*eng_, false);
                 floppy_back(*eng_, false);
+                capture_eeprom(*eng_, false);
             }
         }
         if (fast) { std::this_thread::yield(); continue; }
@@ -826,11 +865,13 @@ void Processor::keeper_main()
                 fast_now(*eng_);                       // (a load starting while the host plays nothing)
                 publish(*eng_, false);
                 floppy_back(*eng_, false);
+                capture_eeprom(*eng_, false);
             }
         }
         // the folder drive goes back into its folder 3 s after the A4000's last write
         if (now_ms() - last_wb > 500) {
             last_wb = now_ms();
+            flush_eeprom(false);
             std::shared_ptr<FolderDrive> d;
             { std::lock_guard<std::mutex> l(media_m_); d = media_.folder; }
             bool due = false;
@@ -1226,6 +1267,7 @@ juce::String Processor::folder_writeback_now()
 void Processor::getStateInformation(juce::MemoryBlock& dest)
 {
     flush_enc_midi();
+    flush_eeprom(true);
     juce::ValueTree t("ASeries");
     t.setProperty("master", master_vol.load(), nullptr);
     t.setProperty("rec", rec_vol.load(), nullptr);

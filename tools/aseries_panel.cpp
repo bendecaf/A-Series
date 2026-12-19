@@ -725,7 +725,7 @@ int main(int argc, char **argv)
 
     auto power_on = [&] {
         take_floppy();
-        if (board) board->save_eeprom();
+        if (board && board->eeprom_dirty()) board->save_eeprom();
         board.reset();
         if (fw_image.empty()) { powered = false; send_note("load the firmware (0475mst1.pgm): Settings, Load firmware or Setup's firmware folder"); return; }
         if (!note.empty()) { note.clear(); ws.broadcast_text("note "); }
@@ -754,7 +754,7 @@ int main(int argc, char **argv)
     };
     auto power_off = [&] {
         take_floppy();
-        if (board) board->save_eeprom();
+        if (board && board->eeprom_dirty()) board->save_eeprom();
         board.reset();
         powered = false;
         ws.broadcast_text("lcd-clear");
@@ -1581,7 +1581,7 @@ int main(int argc, char **argv)
             std::snprintf(s, sizeof s, "status %.1f %d", machine_s, turbo ? 1 : 0);
             ws.broadcast_text(s);
         }
-        if (now - last_eeprom > std::chrono::seconds(10)) { last_eeprom = now; board->save_eeprom(); }
+        if (now - last_eeprom > std::chrono::seconds(10)) { last_eeprom = now; if (board && board->eeprom_dirty() && !board->eeprom_busy()) board->save_eeprom(); }
         for (auto &kv : scsi)                             // a folder drive: written back 3 s after the A4000's last write
             if (kv.second.folder && kv.second.folder->dirty && now - kv.second.folder->last_write > std::chrono::seconds(3)) folder_flush(kv.first);
     }
@@ -1589,7 +1589,7 @@ int main(int argc, char **argv)
     std::fprintf(stderr, "\nstopping\n");
     take_floppy();
     for (auto &kv : scsi) if (kv.second.folder && kv.second.folder->dirty) std::fprintf(stderr, "%s\n", folder_writeback(*kv.second.folder).c_str());
-    if (board) board->save_eeprom();
+    if (board && board->eeprom_dirty()) board->save_eeprom();
     if (board) board->set_aieb1(nullptr);
     aieb1.close_wav();
     if (audio_out) audio_out->close(false);

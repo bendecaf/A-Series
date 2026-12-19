@@ -3,6 +3,7 @@
 // No write-cycle busy time: the chip acknowledges at once.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -14,6 +15,10 @@ public:
 
     std::vector<uint8_t> &data() { return mem_; }
     const std::vector<uint8_t> &data() const { return mem_; }
+    bool dirty() const { return dirty_; }
+    void clear_dirty() const { dirty_ = false; }
+    bool busy() const { return state_ != Idle; }
+    uint64_t write_count() const { return writes_; }
 
     // The master's SCL and SDA levels (the level it drives, or the pulled-up high when the pin is an input).
     void master(bool scl, bool sda)
@@ -48,8 +53,9 @@ private:
 
     void load_byte()
     {
+        if (mem_.empty()) { txbyte_ = 0xFF; out_ = true; return; }
         txbyte_ = mem_[addr_ % mem_.size()];
-        addr_ = (addr_ + 1) % mem_.size();
+        addr_ = uint32_t((addr_ + 1) % mem_.size());
         out_ = (txbyte_ & 0x80) != 0;
     }
 
@@ -68,7 +74,14 @@ private:
             case AddrHi: addr_ = uint32_t(shift_ & 0x0F) << 8; state_ = AddrLo; break;
             case AddrLo: addr_ |= shift_; state_ = Wdata; break;
             case Wdata:
-                mem_[addr_ % mem_.size()] = shift_;
+                if (!mem_.empty()) {
+                    const size_t i = addr_ % mem_.size();
+                    if (mem_[i] != shift_) {
+                        mem_[i] = shift_;
+                        dirty_ = true;
+                        ++writes_;
+                    }
+                }
                 addr_ = (addr_ & ~31u) | ((addr_ + 1) & 31u);
                 break;
             default: break;
@@ -95,6 +108,8 @@ private:
     uint8_t shift_ = 0, txbyte_ = 0;
     uint32_t addr_ = 0;
     bool pscl_ = true, psda_ = true, out_ = true, tx_ = false, txnext_ = false, master_ack_ = false;
+    mutable bool dirty_ = false;
+    uint64_t writes_ = 0;
 };
 
 }  // namespace a4000

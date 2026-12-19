@@ -1,11 +1,14 @@
 #include "a4000.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 
 #include "aieb1.hpp"
 #include "eeprom24.hpp"
@@ -16,6 +19,18 @@
 #include "mame/sound/swp30.h"
 #include "compat/membus.h"
 
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <io.h>
+#elif !defined(__wasi__)
+#  include <unistd.h>
+#endif
 namespace a4000 {
 
 namespace {
@@ -65,7 +80,101 @@ constexpr SvcStub kSvcStubs[] = {
     {0x412D8, -272}
 };
 
+#if defined(_WIN32)
+bool path_to_wide(const std::string &path, std::wstring &out)
+{
+    if (path.empty() || path.size() > size_t(std::numeric_limits<int>::max())) return false;
+    auto convert = [&](UINT cp, DWORD flags) -> bool {
+        const int need = MultiByteToWideChar(cp, flags, path.data(), int(path.size()), nullptr, 0);
+        if (need <= 0) return false;
+        out.assign(size_t(need), L'\0');
+        return MultiByteToWideChar(cp, flags, path.data(), int(path.size()), out.data(), need) == need;
+    };
+    // Prefer UTF-8 (JUCE / modern callers); fall back to CP_ACP for narrow Windows CLI paths.
+    return convert(CP_UTF8, MB_ERR_INVALID_CHARS) || convert(CP_ACP, 0);
+}
+#endif
+
+FILE *open_eeprom_read(const std::string &path)
+{
+    if (path.empty() || path.find('\0') != std::string::npos) return nullptr;
+#if defined(_WIN32)
+    std::wstring wpath;
+    if (!path_to_wide(path, wpath)) return nullptr;
+    return _wfopen(wpath.c_str(), L"rb");
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+
 }  // namespace
+
+bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size)
+{
+    if (path.empty() || path.find('\0') != std::string::npos || !data || size == 0) return false;
+    static std::atomic<uint64_t> temp_seq{0};
+    const uint64_t seq = temp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Include the counter's address so separate plugin DSOs in one host process never collide.
+    const uintptr_t dso_tag = reinterpret_cast<uintptr_t>(&temp_seq);
+#if defined(_WIN32)
+    std::wstring wpath;
+    if (!path_to_wide(path, wpath)) return false;
+    const std::wstring wtmp = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"."
+        + std::to_wstring(dso_tag) + L"." + std::to_wstring(seq);
+    FILE *f = _wfopen(wtmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = std::fwrite(data, 1, size, f) == size && std::fflush(f) == 0;
+    if (ok) {
+        const int fd = _fileno(f);
+        if (fd >= 0 && _commit(fd) != 0 && errno != EINVAL) ok = false;
+    }
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        DeleteFileW(wtmp.c_str());
+        return false;
+    }
+    bool moved = false;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        const DWORD err = GetLastError();
+        if (attempt == 3 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
+        Sleep(DWORD(5 * (attempt + 1) + (seq & 7u)));
+    }
+    if (!moved) {
+        DeleteFileW(wtmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    std::string tmp = path + ".tmp.";
+#if !defined(__wasi__)
+    tmp += std::to_string(static_cast<unsigned long>(::getpid())) + ".";
+#endif
+    tmp += std::to_string(dso_tag) + "." + std::to_string(seq);
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    bool ok = std::fwrite(data, 1, size, f) == size && std::fflush(f) == 0;
+#if !defined(__wasi__)
+    if (ok) {
+        const int fd = fileno(f);
+        if (fd >= 0) {
+            int r = 0;
+            do { r = ::fsync(fd); } while (r != 0 && errno == EINTR);
+            if (r != 0 && errno != EINVAL && errno != EROFS && errno != ENOTSUP && errno != EOPNOTSUPP) ok = false;
+        }
+    }
+#endif
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok || std::rename(tmp.c_str(), path.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        return false;
+    }
+    return true;
+#endif
+}
 
 // ---- the .pgm decoder --------------------------------------------------------------------------------------------------
 
@@ -513,7 +622,7 @@ struct Board::Impl {
         for (auto &d : cfg.m_devices) d->set_machine(&machine);
 
         if (!opt.eeprom_path.empty()) {
-            if (FILE *f = std::fopen(opt.eeprom_path.c_str(), "rb")) {
+            if (FILE *f = open_eeprom_read(opt.eeprom_path)) {
                 const size_t n = std::fread(eeprom.data().data(), 1, eeprom.data().size(), f);
                 (void)n;
                 std::fclose(f);
@@ -1305,6 +1414,11 @@ std::vector<uint32_t> Board::jumps() const { return std::vector<uint32_t>(p_->ju
 const rs7000lcd::Sed1335 &Board::lcd() const { return p_->lcd; }
 rs7000lcd::Frame Board::lcd_frame() const { return p_->lcd.render(); }
 std::vector<uint8_t> &Board::eeprom_data() { return p_->eeprom.data(); }
+const std::vector<uint8_t> &Board::eeprom_data() const { return p_->eeprom.data(); }
+bool Board::eeprom_dirty() const { return p_->eeprom.dirty(); }
+void Board::eeprom_clean() { p_->eeprom.clear_dirty(); }
+bool Board::eeprom_busy() const { return p_->eeprom.busy(); }
+uint64_t Board::eeprom_writes() const { return p_->eeprom.write_count(); }
 // A floppy from the host.  Swapping one disk for another at once fooled the firmware: its poll (every 1.5 s while a floppy is mounted:
 // 0x14D36A -> 0x1501A4 -> 0x18C756) saw the change latch with a disk in ("changed", 0xA900), re-read the disk's ID and kept the old disk's
 // volume list, so DISK went on showing (and loading from) the old floppy.  A real swap leaves the drive empty for a moment: the poll sees
@@ -1417,10 +1531,9 @@ uint16_t Board::latch(int index) const { return p_->led_latch[index & 15]; }
 bool Board::save_eeprom() const
 {
     if (p_->opt.eeprom_path.empty()) return false;
-    FILE *f = std::fopen(p_->opt.eeprom_path.c_str(), "wb");
-    if (!f) return false;
-    const bool ok = std::fwrite(p_->eeprom.data().data(), 1, p_->eeprom.data().size(), f) == p_->eeprom.data().size();
-    std::fclose(f);
+    const auto &data = p_->eeprom.data();
+    const bool ok = write_eeprom_file(p_->opt.eeprom_path, data.data(), data.size());
+    if (ok) p_->eeprom.clear_dirty();
     return ok;
 }
 void Board::reset() { p_->reset(); }
