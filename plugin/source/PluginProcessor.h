@@ -87,7 +87,7 @@ public:
     juce::VST3ClientExtensions* getVST3ClientExtensions() override { return this; }
     bool getPluginHasMainInput() const override { return !JucePlugin_IsSynth; }   // VST3: kAux (sidechain) on instrument, kMain on A-Series FX
 #ifdef HAS_CLAP_JUCE_EXTENSIONS
-    bool isInputMain(int) override { return !JucePlugin_IsSynth; }                // CLAP: aux on instrument, main on A-Series FX
+    bool isInputMain(int port) override { return port == 0 && !JucePlugin_IsSynth; }   // CLAP: aux on instrument, main on A-Series FX
 #endif
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }

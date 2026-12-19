@@ -228,10 +228,11 @@ void test_vst3_binary(const juce::String& vst3Path)
                         data.numSamples = kBlock;
                         data.numInputs = 1; data.inputs = &inBus;
                         data.numOutputs = 1; data.outputs = &outBus;
-                        check(proc->process(data) == Steinberg::kResultOk, "VST3 process() with stereo kAux input");
+                        check(proc->process(data) == Steinberg::kResultOk,
+                              kIsEffect ? "VST3 process() with stereo kMain input" : "VST3 process() with stereo kAux input");
                         float pkActive = 0.0f;
                         for (int i = 0; i < kBlock; ++i) pkActive = std::max(pkActive, std::max(std::fabs(outL[size_t(i)]), std::fabs(outR[size_t(i)])));
-                        check(pkActive < 1e-6f, "VST3 active process() does not leak dry sidechain to output");
+                        check(pkActive < 1e-6f, "VST3 active process() does not leak dry audio input to output");
 
                         // Now engage VST3 bypass parameter ('byps' = 0x62797073) with active audio input
                         std::fill(outL.begin(), outL.end(), 0.25f);
@@ -341,11 +342,12 @@ void test_clap_binary(const juce::String& clapPath)
                 proc.audio_inputs = &inBuf; proc.audio_inputs_count = 1;
                 proc.audio_outputs = outPorts; proc.audio_outputs_count = 6;
                 proc.in_events = &inEv; proc.out_events = &outEv;
-                check(p->process(p, &proc) != CLAP_PROCESS_ERROR, "CLAP process() with stereo aux input");
+                check(p->process(p, &proc) != CLAP_PROCESS_ERROR,
+                      kIsEffect ? "CLAP process() with stereo main input" : "CLAP process() with stereo aux input");
                 float pkClap = 0.0f;
                 for (const auto& ch : outBufs)
                     for (float s : ch) pkClap = std::max(pkClap, std::fabs(s));
-                check(pkClap < 1e-6f, "CLAP process() does not leak dry aux input to any output port");
+                check(pkClap < 1e-6f, "CLAP process() does not leak dry audio input to any output port");
 
                 p->stop_processing(p);
                 p->deactivate(p);
@@ -703,14 +705,16 @@ void test_processor_audio_input()
     std::printf("  PLAY ADInput E2-LoFi: peak=%.4f (vs dry %.4f)\n", adEf2Peak, adDryPeak);
     check(adEf2Peak > adDryPeak * 1.8, "PLAY-ADInput routed to Master Ef2 applies LoFi effect");
 
-    enc(1, 2, 60);      // Output1 -> E4-Through (Slave SWP30B effect on A5000)
-    run_capture(20, kRate, kBlock, 0.5f, nullptr);
-    std::vector<float> adEf4;
-    const double adEf4Peak = run_capture(30, kRate, kBlock, 0.5f, &adEf4);
-    double adEf4Amp = 0, adEf4Snr = 0, adEf4Step = 0;
-    fit_1khz(adEf4, 0, std::min<size_t>(adEf4.size(), 4096), kRate, adEf4Amp, adEf4Snr, adEf4Step);
-    std::printf("  PLAY ADInput E4-Through (slave): peak=%.4f amp1k=%.4f SNR=%.1f dB\n", adEf4Peak, adEf4Amp, adEf4Snr);
-    check(adEf4Peak >= 0.02 && adEf4Snr >= 45.0, "PLAY-ADInput routed to Slave Ef4 crosses Master->Slave->Master cleanly");
+    if (proc.is_a5000()) {
+        enc(1, 2, 60);      // Output1 -> E4-Through (Slave SWP30B effect on A5000)
+        run_capture(20, kRate, kBlock, 0.5f, nullptr);
+        std::vector<float> adEf4;
+        const double adEf4Peak = run_capture(30, kRate, kBlock, 0.5f, &adEf4);
+        double adEf4Amp = 0, adEf4Snr = 0, adEf4Step = 0;
+        fit_1khz(adEf4, 0, std::min<size_t>(adEf4.size(), 4096), kRate, adEf4Amp, adEf4Snr, adEf4Step);
+        std::printf("  PLAY ADInput E4-Through (slave): peak=%.4f amp1k=%.4f SNR=%.1f dB\n", adEf4Peak, adEf4Amp, adEf4Snr);
+        check(adEf4Peak >= 0.02 && adEf4Snr >= 45.0, "PLAY-ADInput routed to Slave Ef4 crosses Master->Slave->Master cleanly");
+    }
 
     enc(0, -1, 30);
     enc(1, -1, 50);     // ADInput = off

@@ -17,7 +17,7 @@ public:
 
     void prepare(double host_rate)
     {
-        rate_ = host_rate > 0 ? host_rate : kOutRate;
+        rate_ = (std::isfinite(host_rate) && host_rate > 0) ? host_rate : kOutRate;
         step_ = rate_ / kOutRate;                                    // host samples per output frame
         const double fc = std::min(0.454 * kOutRate, 0.45 * rate_) / rate_;   // cut-off, in cycles per host sample
         half_ = std::max(8.0, kLobes / (2 * fc));                    // half-width in host samples: 32 zero crossings each side
@@ -28,6 +28,8 @@ public:
             const double a = 2 * fc * x;
             kern_[i] = float(2 * fc * (a < 1e-9 ? 1.0 : std::sin(kPi * a) / (kPi * a)) * w);
         }
+        const size_t cap = 4096 + 2 * size_t(std::ceil(half_)) + 1024;
+        for (auto& b : buf_) b.reserve(cap);
         reset();
     }
     double rate() const { return rate_; }

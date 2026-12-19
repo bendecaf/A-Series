@@ -353,7 +353,9 @@ struct Board::Impl {
     u16 spf_reg[4] = {};
     bool dbg_spf = std::getenv("A4K_SPF") != nullptr;
     uint64_t spf_words = 0;
-    std::deque<u16> spf_fifo;             // 16-bit words (L, R, ...) waiting for DMAC ch0 or CPU reads of 0x880000
+    static constexpr unsigned kSpfFifoCap = 128;   // power of 2; 64 stereo frames
+    u16 spf_fifo[kSpfFifoCap] = {};       // 16-bit words (L, R, ...) waiting for DMAC ch0 or CPU reads of 0x880000
+    unsigned spf_head = 0, spf_len = 0;
     unsigned spf_div_cnt = 0;             // decimation counter for reg[1] bits 8..10 (44.1k / 22k / 11k / 5k)
     std::deque<int16_t> ain;              // the A/D converter's frames waiting (L R ...), oldest first
     bool ain_primed = false;              // a short lead is queued before the first frame goes in (see audio_input)
@@ -379,22 +381,25 @@ struct Board::Impl {
         if (!(spf_reg[2] & 8)) return;    // DMA / FIFO capture off
         const unsigned div = 1u << ((spf_reg[1] >> 8) & 7);
         if ((spf_div_cnt++ % div) == 0) {
-            while (spf_fifo.size() > 126) { spf_fifo.pop_front(); spf_fifo.pop_front(); }   // cap FIFO at 128 words, keeping L/R pair alignment
-            spf_fifo.push_back(u16(s[0]));
-            spf_fifo.push_back(u16(s[1]));
+            while (spf_len > kSpfFifoCap - 2) { spf_head = (spf_head + 2) & (kSpfFifoCap - 1); spf_len -= 2; }   // keep L/R pair alignment
+            spf_fifo[(spf_head + spf_len) & (kSpfFifoCap - 1)] = u16(s[0]);
+            spf_fifo[(spf_head + spf_len + 1) & (kSpfFifoCap - 1)] = u16(s[1]);
+            spf_len += 2;
         }
-        while (!spf_fifo.empty()) {
-            uint8_t buf[256];
-            const size_t nw = std::min<size_t>(spf_fifo.size(), sizeof(buf) / 2);
-            for (size_t i = 0; i < nw; i++) {
-                buf[2 * i] = uint8_t(spf_fifo[i] >> 8);
-                buf[2 * i + 1] = uint8_t(spf_fifo[i]);
+        if (spf_len) {
+            uint8_t buf[kSpfFifoCap * 2];
+            for (unsigned i = 0; i < spf_len; i++) {
+                const u16 w = spf_fifo[(spf_head + i) & (kSpfFifoCap - 1)];
+                buf[2 * i] = uint8_t(w >> 8);
+                buf[2 * i + 1] = uint8_t(w);
             }
-            const int moved = fdc_dma(buf, int(nw * 2), true, 0x00880000);
-            if (moved <= 0) break;
-            const size_t popped = size_t(moved / 2);
-            spf_fifo.erase(spf_fifo.begin(), spf_fifo.begin() + long(popped));
-            spf_words += popped;
+            const int moved = fdc_dma(buf, int(spf_len * 2), true, 0x00880000);
+            if (moved > 0) {
+                const unsigned popped = unsigned(moved / 2);
+                spf_head = (spf_head + popped) & (kSpfFifoCap - 1);
+                spf_len -= popped;
+                spf_words += popped;
+            }
         }
     }
     // Cycle at which active SPF DMA (DMAC ch0) reaches TCR == 0, or 0 if inactive; keeps idle_skip from overshooting DEI0.
@@ -406,8 +411,8 @@ struct Board::Impl {
         uint32_t tcr = cpu->internal_r32(0xFFFF86C8 + 16 * ch) & 0xFFFFFF;
         if (tcr == 0) tcr = 0x1000000;
         uint64_t frames_left = 1;
-        if (spf_fifo.size() < tcr) {
-            const uint64_t pairs = (tcr - spf_fifo.size() + 1) / 2;
+        if (spf_len < tcr) {
+            const uint64_t pairs = (tcr - spf_len + 1) / 2;
             const uint64_t div = 1ull << ((spf_reg[1] >> 8) & 7);
             const uint64_t rem = spf_div_cnt % div;
             const uint64_t first = rem == 0 ? 1 : (div - rem + 1);
@@ -416,13 +421,13 @@ struct Board::Impl {
         const uint64_t target_f = swp_frames + frames_left;
         const uint64_t q = target_f / Board::kSampleRate, r = target_f % Board::kSampleRate;
         const uint64_t cyc = q * opt.cpu_hz + (r * opt.cpu_hz + Board::kSampleRate - 1) / Board::kSampleRate;
-        return cyc > now ? cyc : 0;
+        return std::max(cyc, now + 1);
     }
     void spf_write(int r, u16 v)
     {
         if (r == 2 && ((spf_reg[2] ^ v) & 0x0018)) {
             swp_catch_up();
-            if ((spf_reg[2] ^ v) & 8) { spf_fifo.clear(); spf_div_cnt = 0; }
+            if ((spf_reg[2] ^ v) & 8) { spf_head = spf_len = 0; spf_div_cnt = 0; }
         }
         if (r == 1 && ((spf_reg[1] ^ v) & 0x0700)) {
             swp_catch_up();
@@ -435,9 +440,10 @@ struct Board::Impl {
         const int r = int(a >> 1) & 3;
         if (r == 0) {
             swp_catch_up();
-            if (spf_fifo.empty()) return 0;
-            const u16 v = spf_fifo.front();
-            spf_fifo.pop_front();
+            if (!spf_len) return 0;
+            const u16 v = spf_fifo[spf_head];
+            spf_head = (spf_head + 1) & (kSpfFifoCap - 1);
+            spf_len--;
             spf_words++;
             return v;
         }
@@ -446,7 +452,7 @@ struct Board::Impl {
             const uint64_t now = cpu->total_cycles();
             const uint64_t half_frames = (now / opt.cpu_hz) * (2 * Board::kSampleRate) + (now % opt.cpu_hz) * (2 * Board::kSampleRate) / opt.cpu_hz;
             const bool frame = (half_frames & 1) != 0;
-            return u16((frame ? 0x0100 : 0) | (spf_fifo.empty() ? 0x0002 : 0));
+            return u16((frame ? 0x0100 : 0) | (spf_len == 0 ? 0x0002 : 0));
         }
         return spf_reg[r];
     }
@@ -845,7 +851,7 @@ struct Board::Impl {
         audio.clear(); audio_head = 0;
         dc_x[0] = dc_x[1] = dc_y[0] = dc_y[1] = 0;
         std::fill(std::begin(spf_reg), std::end(spf_reg), u16(0));
-        spf_fifo.clear(); spf_div_cnt = 0;
+        spf_head = spf_len = 0; spf_div_cnt = 0;
         led_latch[0xF] = 0;               // (IC51 cleared by RES)
         mute_dac = mute_shunt = 0;        // RES: the outputs cut, the DACs muted
         for (auto &d : cfg.m_devices) d->device_reset();
