@@ -89,8 +89,13 @@ The window is the front panel and nothing else: the panel fills it edge to edge,
   the way the page draws them.
 
 **Mouse:** click the keys; drag or scroll on the encoders (a click pushes one); drag the knobs.
-**Audio input (0.7.0):** the plug-in has an optional stereo input, "Audio In" (off until the host routes something to it: a side-chain
-or input selector, depending on the host). It is the A/D converter of the unit: the REC pages (RECORD, the level meter, MONITOR) and sampling
+**Audio input (0.7.0, fixed in 0.7.1):** the plug-in has an optional stereo input, "Audio In" (off until the host routes something to it: a side-chain
+or input selector, depending on the host).  Some hosts (Ableton Live, Logic, FL Studio ...) only give audio inputs to audio effects, so there
+is also **A-Series FX**, the same plug-in listed as an effect (AU music effect, VST3 Fx, CLAP audio-effect; its own plug-in code A5k6,
+bundle id and CLAP id, so both can be installed).  Its input is on from the start and carries the track's audio.  The converter's signal
+also reaches the sampler's sound chip as its serial inputs MELI 0 / 1 (the firmware's PLAY-ADInput page: ADInput on, Output1 / Output2 and
+their levels), so with ADInput on the audio comes out of the unit's outputs and through its effects, which makes the board an effects
+processor.  Build it with `-DASERIES_EFFECT=ON` (another build folder). It is the A/D converter of the unit: the REC pages (RECORD, the level meter, MONITOR) and sampling
 work from it (checked in the emulator: a sine recorded through RECORD plays back at the right pitch). The host's rate is converted to 44.1 kHz (a 32-lobe windowed sinc, pass band 0.454 fs); a mono input feeds both channels.
 **REC VOL** is the gain in front of the converter: unity at 12 o'clock (its default), +6 dB at full, off at zero; the converter clips at
 0 dBFS. The input only goes to the sampler's recording; whether the REC page's MONITOR plays it through the outputs has not been
@@ -130,7 +135,7 @@ From the top:
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.0". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.1". |
 
 **New disk size:**
 
@@ -504,7 +509,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.0` → `0.7.0`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.1` → `0.7.1`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):

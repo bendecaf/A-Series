@@ -40,24 +40,48 @@ else()
   FetchContent_MakeAvailable(juce)
 endif()
 
-set(ASERIES_VERSION 0.7.0)                          # (a release tag v0.7.1 sets it: .github/workflows/plugins.yml)
+set(ASERIES_VERSION 0.7.1)                          # (a release tag v0.7.2 sets it: .github/workflows/plugins.yml)
 set(ASERIES_HOMEPAGE "https://github.com/sneak-thief/A-Series" CACHE STRING "the page Settings links to (A-Series on GitHub)")
 
+# -DASERIES_EFFECT=ON: the same plug-in listed as an audio EFFECT (a music effect for AU, "Fx" for VST3, audio-effect for CLAP) under the
+# name "A-Series FX" and its own plug-in code, so that hosts that only hand audio inputs to effects (Ableton Live, Logic, FL Studio, ...)
+# route a track's audio to the board's A/D input.  MIDI still reaches it.  Both builds can be installed side by side.
+option(ASERIES_EFFECT "Build as an audio effect (A-Series FX) instead of an instrument" OFF)
+if(ASERIES_EFFECT)
+  set(ASERIES_NAME "A-Series FX")
+  set(ASERIES_CODE A5k6)
+  set(ASERIES_BUNDLE_ID net.aseries.plugin.fx)
+  set(ASERIES_CLAP_ID io.github.sneak-thief.a-series-fx)
+  set(ASERIES_IS_SYNTH FALSE)
+  set(ASERIES_AU_TYPE kAudioUnitType_MusicEffect)
+  set(ASERIES_VST3_CAT Fx)
+  set(ASERIES_CLAP_FEAT audio-effect stereo)
+else()
+  set(ASERIES_NAME "A-Series")
+  set(ASERIES_CODE A5k5)
+  set(ASERIES_BUNDLE_ID net.aseries.plugin)
+  set(ASERIES_CLAP_ID io.github.sneak-thief.a-series)
+  set(ASERIES_IS_SYNTH TRUE)
+  set(ASERIES_AU_TYPE kAudioUnitType_MusicDevice)
+  set(ASERIES_VST3_CAT Instrument Sampler)
+  set(ASERIES_CLAP_FEAT instrument sampler stereo)
+endif()
+
 juce_add_plugin(ASeries
-  PRODUCT_NAME "A-Series"
+  PRODUCT_NAME "${ASERIES_NAME}"
   VERSION ${ASERIES_VERSION}
   COMPANY_NAME "A-Series"
-  BUNDLE_ID "net.aseries.plugin"
+  BUNDLE_ID "${ASERIES_BUNDLE_ID}"
   PLUGIN_MANUFACTURER_CODE A5k5
-  PLUGIN_CODE A5k5
+  PLUGIN_CODE ${ASERIES_CODE}
   FORMATS ${ASERIES_FORMATS}
-  AU_MAIN_TYPE kAudioUnitType_MusicDevice
-  IS_SYNTH TRUE
+  AU_MAIN_TYPE ${ASERIES_AU_TYPE}
+  IS_SYNTH ${ASERIES_IS_SYNTH}
   NEEDS_MIDI_INPUT TRUE
   NEEDS_MIDI_OUTPUT TRUE
   IS_MIDI_EFFECT FALSE
   EDITOR_WANTS_KEYBOARD_FOCUS TRUE
-  VST3_CATEGORIES Instrument Sampler
+  VST3_CATEGORIES ${ASERIES_VST3_CAT}
   COPY_PLUGIN_AFTER_BUILD FALSE
   VST3_AUTO_MANIFEST FALSE)
 
@@ -96,8 +120,8 @@ if(ASERIES_CLAP)
     FetchContent_MakeAvailable(clap_juce_extensions)
   endif()
   clap_juce_extensions_plugin(TARGET ASeries
-    CLAP_ID "io.github.sneak-thief.a-series"
-    CLAP_FEATURES instrument sampler stereo)
+    CLAP_ID "${ASERIES_CLAP_ID}"
+    CLAP_FEATURES ${ASERIES_CLAP_FEAT})
 endif()
 
 if(UNIX AND NOT APPLE)

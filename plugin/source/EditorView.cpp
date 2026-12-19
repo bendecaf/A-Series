@@ -275,7 +275,8 @@ struct EditorView::Impl {
         Impl& m;
         int type;
         std::vector<std::pair<juce::String, juce::String>> items;   // name, note
-        int hover = -1, press = -1;
+        int hover = -1, press = -1, anchor = -1;
+        std::set<int> sel;                                           // the selected rows (click; ctrl / cmd-click adds; shift-click a range)
         bool dragging = false;
         LibList(Impl& im, int t) : m(im), type(t) {}
         static constexpr int RH = 30;
@@ -291,7 +292,8 @@ struct EditorView::Impl {
             }
             for (int i = 0; i < int(items.size()); i++) {
                 const juce::Rectangle<int> r(0, 2 + i * RH, getWidth(), RH);
-                if (i == hover) { g.setColour(juce::Colours::white); g.fillRect(r); }
+                if (sel.count(i)) { g.setColour(juce::Colour(0xFFF3E3A6)); g.fillRect(r); }
+                else if (i == hover) { g.setColour(juce::Colours::white); g.fillRect(r); }
                 g.setColour(RULE);
                 g.fillRect(r.getX(), r.getBottom() - 1, r.getWidth(), 1);
                 g.setColour(INK);
@@ -305,17 +307,64 @@ struct EditorView::Impl {
         int row(juce::Point<int> p) const { const int i = (p.y - 2) / RH; return p.y >= 2 && i < int(items.size()) ? i : -1; }
         void mouseMove(const juce::MouseEvent& e) override { const int h = row(e.getPosition()); if (h != hover) { hover = h; repaint(); } }
         void mouseExit(const juce::MouseEvent&) override { hover = -1; repaint(); }
-        void mouseDown(const juce::MouseEvent& e) override { press = row(e.getPosition()); dragging = false; }
+        void mouseDown(const juce::MouseEvent& e) override
+        {
+            press = row(e.getPosition());
+            dragging = false;
+            if (press < 0) return;
+            if (e.mods.isShiftDown() && anchor >= 0) {                        // a range from the last one clicked
+                if (!e.mods.isCommandDown()) sel.clear();
+                for (int i = std::min(anchor, press); i <= std::max(anchor, press); i++) sel.insert(i);
+            } else if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {       // one more, or one less
+                if (!sel.erase(press)) sel.insert(press);
+                anchor = press;
+            } else if (!sel.count(press)) { sel = {press}; anchor = press; }  // (a click on a selected one keeps the selection: it may be dragged)
+            repaint();
+        }
+        // what is dragged: the selected rows only (not the whole list, which is what a drag shows of its source otherwise)
+        juce::Image drag_image(const std::vector<int>& rows) const
+        {
+            const int n = int(rows.size()), shown = std::min(n, 6), w = getWidth();
+            juce::Image img(juce::Image::ARGB, w * 2, (shown + (n > shown ? 1 : 0)) * RH * 2, true, juce::SoftwareImageType());
+            juce::Graphics g(img);
+            g.addTransform(juce::AffineTransform::scale(2.0f));
+            for (int k = 0; k < shown + (n > shown ? 1 : 0); k++) {
+                const juce::Rectangle<int> r(0, k * RH, w, RH);
+                g.setColour(juce::Colours::white.withAlpha(0.92f));
+                g.fillRect(r);
+                g.setColour(RULE);
+                g.drawRect(r);
+                g.setColour(INK);
+                g.setFont(body(14));
+                g.drawText(k < shown ? items[size_t(rows[size_t(k)])].first : "+ " + juce::String(n - shown) + " more", r.reduced(8, 0), juce::Justification::centredLeft, true);
+            }
+            return img;
+        }
         void mouseDrag(const juce::MouseEvent& e) override
         {
             if (press < 0 || dragging || e.getDistanceFromDragStart() < 5) return;
             dragging = true;
-            if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor(this))
-                c->startDragging("a5k:" + juce::String(type) + ":" + items[size_t(press)].first, this);
+            std::vector<int> rows(sel.begin(), sel.end());
+            if (rows.empty()) rows = {press};
+            juce::String names;
+            for (int i : rows) names += (names.isEmpty() ? "" : "\n") + items[size_t(i)].first;
+            if (auto* c = juce::DragAndDropContainer::findParentDragContainerFor(this)) {
+                const juce::Point<int> off(-e.getMouseDownPosition().x, -(e.getMouseDownPosition().y - 2 - press * RH));   // (the row that was pressed is under the pointer)
+                const int k = int(std::find(rows.begin(), rows.end(), press) - rows.begin());
+                const juce::Point<int> off2(off.x, off.y - std::min(k, 5) * RH);
+                c->startDragging("a5k:" + juce::String(type) + ":" + names, this, juce::ScaledImage(drag_image(rows), 2.0), false, &off2);
+            }
         }
-        void mouseUp(const juce::MouseEvent&) override
+        void mouseUp(const juce::MouseEvent& e) override
         {
-            if (!dragging && press >= 0) m.audition(items[size_t(press)].first.toStdString());
+            if (!dragging && press >= 0) {
+                if (!e.mods.isShiftDown() && !e.mods.isCommandDown() && !e.mods.isCtrlDown()) {
+                    sel = {press};                                                   // (a plain click: just this one, and it plays)
+                    anchor = press;
+                    repaint();
+                    m.audition(items[size_t(press)].first.toStdString());
+                }
+            }
             press = -1;
         }
     };
@@ -501,7 +550,9 @@ struct EditorView::Impl {
             if (m.model.programs.empty()) { m.set_status("Read the sampler's memory first.", false); return; }
             const juce::String s = d.description.toString().fromFirstOccurrenceOf("a5k:", false, false);
             const int type = s.upToFirstOccurrenceOf(":", false, false).getIntValue();
-            m.model.link(m.model.prog, s.fromFirstOccurrenceOf(":", false, false).toStdString(), type, true);
+            juce::StringArray names;
+            names.addLines(s.fromFirstOccurrenceOf(":", false, false));                // (one name per line: the selected ones)
+            for (const auto& n : names) if (n.isNotEmpty()) m.model.link(m.model.prog, n.toStdString(), type, true);
         }
         static bool audio_file(const juce::String& f)
         {
@@ -688,11 +739,16 @@ struct EditorView::Impl {
         auto fill = [&](LibList& list, int type) {
             std::set<std::string> names;
             for (const auto& o : model.objects) if (o.type == type) names.insert(o.name);
+            std::set<juce::String> kept;                                                // (the selection stays on the same names)
+            for (int i : list.sel) if (i < int(list.items.size())) kept.insert(list.items[size_t(i)].first);
             list.items.clear();
+            list.sel.clear();
+            list.anchor = -1;
             for (const auto& n : names) {
                 juce::String note;
                 if (type == 17) { auto it = model.banks.find(n); if (it != model.banks.end()) note = juce::String(int(it->second.members.size())) + " samples"; }
                 list.items.push_back({n, note});
+                if (kept.count(juce::String(n))) list.sel.insert(int(list.items.size()) - 1);
             }
             list.repaint();
         };
@@ -972,7 +1028,7 @@ struct EditorView::Impl {
         h3(r_lib_b, "SAMPLE BANKS", YELLOW);
         g.setColour(MUTE);
         g.setFont(body(13));
-        g.drawFittedText("Drag a sample or a bank onto the keyboard map to put it in the program. Drop WAV or AIFF files there to bring them in.", r_hint,
+        g.drawFittedText("Drag a sample or a bank onto the keyboard map to put it in the program; click to select, ctrl / cmd or shift-click for several. Drop WAV or AIFF files there to bring them in.", r_hint,
                          juce::Justification::topLeft, 4);
         // the program line
         g.setColour(INK);

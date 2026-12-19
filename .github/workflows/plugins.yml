@@ -1,11 +1,12 @@
 # The plug-ins for Windows, macOS and Linux in one run, as RS7007's (README_Technical.md, "Play it in a DAW"):
+#   (each zip also holds A-Series FX: the same plug-in as an audio effect, built again with -DASERIES_EFFECT=ON)
 #   Windows (x64):  A-Series.vst3, A-Series.clap                clang + MinGW-w64 cross-build on Ubuntu 24.04
 #   macOS (11+):    A-Series.component, .vst3, .clap           universal (Apple silicon + Intel), Xcode, signed ad hoc
 #   Linux (x86-64): A-Series.vst3, A-Series.clap                clang on Ubuntu 24.04 (needs glibc 2.38)
 # Each is packed with its licences, README.txt and SOURCE.txt (scripts/package_plugins.sh, plugin/dist/) and kept as the run's
 # artifact A-Series-<platform>.  Start it from the Actions tab ("Plug-ins", Run workflow: tick the platforms), or push a tag v*:
 # then all three are built and the zips are attached to that tag's release (made and published if the tag has none yet;
-# a draft instead when a platform failed).  The tag's number (v0.7.0 -> 0.7.0) becomes the plug-in's version and the zips' names.
+# a draft instead when a platform failed).  The tag's number (v0.7.1 -> 0.7.1) becomes the plug-in's version and the zips' names.
 # No firmware is needed or used: the plug-ins are built and checked without it.
 name: Plug-ins
 
@@ -42,8 +43,13 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=cmake/clang-mingw-w64-x86_64.cmake
       - name: Build                    # JUCE's big files take about 1.5 GB of memory each to compile
         run: cmake --build build -j4 --target ASeries_VST3 ASeries_CLAP
+      - name: Configure and build A-Series FX (the same plug-in as an audio effect, for hosts that route audio only to effects)
+        run: |
+          cmake -S . -B build-fx -G Ninja -DCMAKE_BUILD_TYPE=Release -DASERIES_PLUGIN=ON -DASERIES_CLAP=ON -DASERIES_EFFECT=ON \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/clang-mingw-w64-x86_64.cmake
+          cmake --build build-fx -j4 --target ASeries_VST3 ASeries_CLAP
       - name: Package
-        run: bash scripts/package_plugins.sh Windows-x64 build out
+        run: bash scripts/package_plugins.sh Windows-x64 build out build-fx
       - uses: actions/upload-artifact@v4
         with: { name: A-Series-Windows-x64, path: "out/*.zip" }
 
@@ -70,6 +76,11 @@ jobs:
           "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
       - name: Build
         run: cmake --build build --config Release --target ASeries_AU ASeries_VST3 ASeries_CLAP -- -quiet
+      - name: Configure and build A-Series FX (the same plug-in as an audio effect, for hosts that route audio only to effects)
+        run: |
+          cmake -S . -B build-fx -G Xcode -DASERIES_PLUGIN=ON -DASERIES_CLAP=ON -DASERIES_EFFECT=ON \
+            "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build build-fx --config Release --target ASeries_AU ASeries_VST3 ASeries_CLAP -- -quiet
       - name: Sign (ad hoc) and check
         run: |
           A=build/plugin/ASeries_artefacts/Release
@@ -82,8 +93,17 @@ jobs:
           killall -9 AudioComponentRegistrar 2>/dev/null || true
           sleep 2
           auval -v aumu A5k5 A5k5
+          F=build-fx/plugin/ASeries_artefacts/Release
+          for b in "$F/AU/A-Series FX.component" "$F/VST3/A-Series FX.vst3" "$F/CLAP/A-Series FX.clap"; do
+            codesign --force --deep --sign - "$b"
+            lipo -info "$b/Contents/MacOS/A-Series FX"
+          done
+          cp -R "$F/AU/A-Series FX.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -v aumf A5k5 A5k6
       - name: Package
-        run: bash scripts/package_plugins.sh macOS build out
+        run: bash scripts/package_plugins.sh macOS build out build-fx
       - uses: actions/upload-artifact@v4
         with: { name: A-Series-macOS, path: "out/*.zip" }
 
@@ -114,8 +134,14 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
       - name: Build
         run: cmake --build build -j4 --target ASeries_VST3 ASeries_CLAP
+      - name: Configure and build A-Series FX (the same plug-in as an audio effect, for hosts that route audio only to effects)
+        run: |
+          cmake -S . -B build-fx -G Ninja -DCMAKE_BUILD_TYPE=Release -DASERIES_PLUGIN=ON -DASERIES_CLAP=ON -DASERIES_EFFECT=ON \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_AR=/usr/bin/llvm-ar -DCMAKE_RANLIB=/usr/bin/llvm-ranlib \
+            -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_MODULE_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+          cmake --build build-fx -j4 --target ASeries_VST3 ASeries_CLAP
       - name: Package
-        run: bash scripts/package_plugins.sh Linux-x64 build out
+        run: bash scripts/package_plugins.sh Linux-x64 build out build-fx
       - uses: actions/upload-artifact@v4
         with: { name: A-Series-Linux-x64, path: "out/*.zip" }
 

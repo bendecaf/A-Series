@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Packs the plug-ins of one build into a release zip with their licences (used by .github/workflows/plugins.yml, as RS7007's):
-#   bash scripts/package_plugins.sh <Windows-x64|Linux-x64|macOS> <build dir> [out dir]
+#   bash scripts/package_plugins.sh <Windows-x64|Linux-x64|macOS> <build dir> [out dir] [A-Series FX build dir]
 # -> <out dir>/A-Series-<version>-<platform>.zip (and the folder it was made from).  The version is ASERIES_VERSION in
 # plugin/CMakeLists.txt; README.txt (README-<platform>.txt with README-common.txt in it) and SOURCE.txt come from plugin/dist/.
 # Run from the repository's top folder.  No firmware, dump or sample goes in: only the binaries, the texts and the licences.
 set -euo pipefail
-platform=$1; build=$2; out=${3:-out}
+platform=$1; build=$2; out=${3:-out}; fxbuild=${4:-}   # (fxbuild: the same sources configured with -DASERIES_EFFECT=ON: A-Series FX)
 version=$(sed -n 's/^set(ASERIES_VERSION \([0-9.]*\)).*/\1/p' plugin/CMakeLists.txt)
 name=A-Series-$version-$platform
 art=$build/plugin/ASeries_artefacts/Release
@@ -20,6 +20,9 @@ case $platform in
   *) echo "unknown platform $platform" >&2; exit 1 ;;
 esac
 for b in "${bundles[@]}"; do cp -R "$art/$b" "$dir/"; done
+if [ -n "$fxbuild" ]; then
+  for b in "${bundles[@]}"; do cp -R "$fxbuild/plugin/ASeries_artefacts/Release/${b/A-Series/A-Series FX}" "$dir/"; done
+fi
 
 cp plugin/dist/licenses/*.txt "$dir/licenses/"
 cp NOTICE.md "$dir/NOTICE.md"                                     # (what the licences in licenses/ cover)

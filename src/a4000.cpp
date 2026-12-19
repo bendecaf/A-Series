@@ -352,6 +352,7 @@ struct Board::Impl {
     uint64_t spf_words = 0;
     std::deque<int16_t> ain;              // the A/D converter's frames waiting (L R ...), oldest first
     bool ain_primed = false;              // a short lead is queued before the first frame goes in (see audio_input)
+    s32 ad_meli[2] = {};                  // the A/D pair as the SWP30B's MELI 0 / 1 see it
     int16_t ain_last[2] = {};             // the last pair: an empty queue lets it die away instead of a click
     void spf_frame()
     {
@@ -362,6 +363,12 @@ struct Board::Impl {
             ain_primed = false;
             for (int c = 0; c < 2; c++) s[c] = ain_last[c] = int16_t(ain_last[c] * 7 / 8);
         }
+        // The same converter output also reaches the SWP30B: the firmware's A/D INPUT part (PLAY-ADInput, "ADInput on") mixes the serial
+        // inputs MELI 0 (left) and 1 (right) (16 bit raised by 8, like the chip's own MELO) to StereoOut and the effects sends.  Measured
+        // with the firmware: mixer inputs 0x50 / 0x51 are the only MELI ones it programs, and with ADInput off they stay silent.  This is what
+        // makes the board an effects processor.  The A5000's slave part adds its own into the same inputs (slave_sample, which runs first).
+        ad_meli[0] = s32(s[0]) * 256; ad_meli[1] = s32(s[1]) * 256;
+        if (!slave) { swp.set_meli(0, ad_meli[0]); swp.set_meli(1, ad_meli[1]); }
         if (!(spf_reg[2] & 8)) return;    // DMA requests off
         uint8_t buf[4] = {uint8_t(uint16_t(s[0]) >> 8), uint8_t(s[0]), uint8_t(uint16_t(s[1]) >> 8), uint8_t(s[1])};
         const int n = fdc_dma(buf, 4, true, 0x00880000);
@@ -1134,6 +1141,7 @@ void Board::Impl::slave_sample()
         }
     }
     for (int i = 0; i < 16; i++) swp.set_meli(i, off ? 0 : slave->swp.melo(i));
+    for (int i = 0; i < 2; i++) swp.set_meli(i, (off ? 0 : slave->swp.melo(i)) + ad_meli[i]);   // + the A/D converter (spf_frame): MELI 0 / 1
     for (int i = 0; i < 16; i++) aieb1_in.slave_melo[i] = slave->swp.melo_out(i);   // (the AIEB1's, as they leave: src/aieb1.hpp)
     for (int i = 0; i < 4; i++) aieb1_in.slave_dac[i] = slave->swp.dac(i);
 }

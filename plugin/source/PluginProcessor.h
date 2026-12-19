@@ -209,6 +209,8 @@ private:
     // the audio thread's own: the sound around blocks with no sound (fade out from the last sample, back in where it starts again)
     bool au_quiet_ = false;
     float au_last_[2] = {};
+    std::vector<float> host_in_l_, host_in_r_;         // the host's Audio In of this block, copied before buffer.clear() (the input and output share the buffer)
+    int host_in_ch_ = 0;                                // 0: the bus is off or carries nothing
     int au_fade_in_ = 0;
     bool au_fade_wait_ = false;
     double au_hold_until_ = 0;

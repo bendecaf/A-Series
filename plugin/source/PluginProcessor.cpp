@@ -121,7 +121,8 @@ const char* const Processor::kAuxBusNames[kAuxBuses] = {"AS1-AS2", "AS3-AS4", "A
 
 juce::AudioProcessor::BusesProperties Processor::make_buses()
 {
-    auto b = BusesProperties().withInput("Audio In", juce::AudioChannelSet::stereo(), false)   // the A/D converter (off until the host routes something in)
+    // the A/D converter: off until the host routes something in (the instrument), on (the effect, A-Series FX: its main input)
+    auto b = BusesProperties().withInput("Audio In", juce::AudioChannelSet::stereo(), !JucePlugin_IsSynth)
                  .withOutput("Output", juce::AudioChannelSet::stereo(), true);
     for (const char* n : kAuxBusNames) b = b.withOutput(n, juce::AudioChannelSet::stereo(), false);   // (off until the host turns them on)
     return b;
@@ -595,6 +596,18 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     last_block_ms_ = now_ms();
     const int n = buffer.getNumSamples();
     const int nch = buffer.getNumChannels();
+    // AUDIO IN: the host's input shares this buffer with the output, so it is taken out BEFORE the buffer is cleared (cleared first, the
+    // board's A/D converter only ever heard silence).  Only the main input bus (bus 0) is read, and only when the host has it enabled.
+    host_in_ch_ = 0;
+    if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
+        auto ib = getBusBuffer(buffer, true, 0);
+        const int ic = ib.getNumChannels();
+        if (ic > 0 && ib.getNumSamples() == n) {
+            host_in_l_.assign(ib.getReadPointer(0), ib.getReadPointer(0) + n);
+            if (ic > 1) host_in_r_.assign(ib.getReadPointer(1), ib.getReadPointer(1) + n); else host_in_r_ = host_in_l_;
+            host_in_ch_ = ic;
+        }
+    }
     buffer.clear();
     if (n <= 0 || nch <= 0) { midi.clear(); return; }
     const int ramp = std::max(1, int(host_rate_ * 0.005));   // 5 ms each way
@@ -616,18 +629,12 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     if (!lock.owns_lock() || !eng_) { midi.clear(); silent(); return; }
     Engine& e = *eng_;
     apply_inputs(e);
-    // AUDIO IN: the host's input, to the board's A/D converter at 44.1 kHz.  Copied first: the input and the output share the host's buffer.
-    if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
-        auto ib = getBusBuffer(buffer, true, 0);
-        const int ic = ib.getNumChannels();
-        if (ic > 0 && ib.getNumSamples() == n) {
-            if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
-            e.in_l.assign(ib.getReadPointer(0), ib.getReadPointer(0) + n);
-            if (ic > 1) e.in_r.assign(ib.getReadPointer(1), ib.getReadPointer(1) + n); else e.in_r = e.in_l;
-            e.in_pcm.clear();
-            e.adc.process(e.in_l.data(), e.in_r.data(), n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
-            if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
-        }
+    // AUDIO IN: the host's input (copied above), to the board's A/D converter at 44.1 kHz.
+    if (host_in_ch_ > 0) {
+        if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
+        e.in_pcm.clear();
+        e.adc.process(host_in_l_.data(), host_in_r_.data(), n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
+        if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
     } else if (e.adc.rate() > 0) e.adc.reset();         // (off: starts clean when it is routed again)
     // MIDI IN: the host's events, in order, each at its own sample of the block (below)
     std::vector<std::pair<int, std::string>>& events = e.events;

@@ -20,7 +20,7 @@ From the top:
                   files + 256 MB, up to 2 GB; held in memory, so it takes that much RAM); INTERNAL: where it is, Back up,
                   New INTERNAL... (backed up, then made again empty).
   Reset Emulator  restarts the sampler; under it, "A-Series on GitHub" (the project page) and the format and version of
-                  this instance (e.g. "A-Series VST3 0.7.0").  The folder drive goes back into its folder by itself, 3 s
+                  this instance (e.g. "A-Series VST3 0.7.1").  The folder drive goes back into its folder by itself, 3 s
                   after the A4000's last write to it.
 A project keeps the volume knobs, the window's size, the floppy (or the zip it came from), the hard-disk and CD images that were
 in, and its INTERNAL.
@@ -36,7 +36,9 @@ Disks.  Everything the sampler saves to a SCSI disk of the plug-in is kept:
 
 The panel: click the keys; drag or scroll on the five encoders (a click pushes one); drag MASTER VOL / REC VOL.
 Audio input: the plug-in has an optional stereo "Audio In" (turn it on in the host: a side-chain or input selector).  It is the unit's
-A/D converter, so the REC pages record from it; REC VOL is its gain (unity at 12 o'clock).
+A/D converter, so the REC pages record from it; REC VOL is its gain (unity at 12 o'clock).  Hosts that only route audio to effects
+(Ableton Live, Logic, FL Studio ...) get "A-Series FX": the same plug-in listed as an effect, with its input on.  On the unit, PLAY-ADInput
+(ADInput on) mixes the input into its outputs and effects.
 MIDI learn: right-click an encoder, then turn a relative MIDI encoder back and forth (it takes the first controller that sends -1 / +1;
 an encoder that had it loses it).  Right-click again cancels; shift + right-click forgets the assignment.
 Computer keys: 1-6 F1-F6, C / A / S COMMAND / ASSIGNABLE / AUDITION, P / E / R / D / U PLAY / EDIT / REC / DISK / UTILITY,
