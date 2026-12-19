@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "AdcIn.h"
 #include "DacModel.h"
 #include "EncMidi.h"
 #include "Media.h"

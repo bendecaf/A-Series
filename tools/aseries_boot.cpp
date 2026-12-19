@@ -38,7 +38,7 @@ int main(int argc, char **argv)
     if (std::getenv("A4K_SWP_LOG")) smu2000::g_verbose = true;   // the SWP30's log (key-ons with their sample addresses ...) on stderr
 
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <firmware.pgm | decoded.bin> [--seconds S] [--dip HEX] [--jit] [--quiet] [--hz N] [--eeprom FILE] [--jumps N] [--dump-onchip] [--aieb1] [--aieb1-wav F] [--aieb1-monitor]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <firmware.pgm | decoded.bin> [--seconds S] [--dip HEX] [--jit] [--quiet] [--hz N] [--eeprom FILE] [--jumps N] [--dump-onchip] [--aieb1] [--aieb1-wav F] [--aieb1-monitor] [--audio-in F.wav | --audio-in-sine HZ[:AMP]]\n", argv[0]);
         return 2;
     }
     a4000::Options opt;
@@ -48,6 +48,8 @@ int main(int argc, char **argv)
     std::string wav_path, slave_path, midi_out_path;
     bool aieb1_on = false, aieb1_monitor = false;
     std::string aieb1_wav;
+    std::string audio_in_wav;                // --audio-in: a 16-bit PCM WAV (mono or stereo, 44.1 kHz) played into the A/D input from the start
+    double ain_hz = 0, ain_amp = 0.5;        // --audio-in-sine: a sine of ain_hz at ain_amp of full scale, both channels
     unsigned midi_speed = 1;
     std::string lcd_png, keyscan, floppy, serial, dump_dram, floppy_late;
     std::vector<std::pair<double, std::string>> monitor_at;
@@ -65,6 +67,8 @@ int main(int argc, char **argv)
         else if (a == "--hz" && i + 1 < argc) opt.cpu_hz = uint32_t(std::strtoul(argv[++i], nullptr, 10));
         else if (a == "--jit") opt.jit = true;
         else if (a == "--wav" && i + 1 < argc) wav_path = argv[++i];
+        else if (a == "--audio-in" && i + 1 < argc) audio_in_wav = argv[++i];
+        else if (a == "--audio-in-sine" && i + 1 < argc) { ain_hz = std::atof(argv[++i]); if (const char *c = std::strchr(argv[i], ':')) ain_amp = std::atof(c + 1); }
         else if (a == "--aieb1") aieb1_on = true;
         else if (a == "--aieb1-monitor") { aieb1_on = true; aieb1_monitor = true; }
         else if (a == "--aieb1-wav" && i + 1 < argc) { aieb1_on = true; aieb1_wav = argv[++i]; }
@@ -189,10 +193,42 @@ int main(int argc, char **argv)
             if (!wav_path.empty()) wav.insert(wav.end(), buf, buf + 2 * n);
         }
     };
+    // the A/D input: frames for the machine time of each slice (the same count the machine renders), from a WAV or a sine
+    std::vector<int16_t> ain_data;           // L R ... of the WAV
+    if (!audio_in_wav.empty()) {
+        std::vector<uint8_t> w;
+        if (!slurp(audio_in_wav.c_str(), w) || w.size() < 44 || std::memcmp(w.data(), "RIFF", 4) || std::memcmp(w.data() + 8, "WAVE", 4)) { std::fprintf(stderr, "%s: not a WAV file\n", audio_in_wav.c_str()); return 1; }
+        int ch = 0, bits = 0; size_t dpos = 0, dlen = 0;
+        for (size_t p = 12; p + 8 <= w.size();) {
+            const uint32_t len = uint32_t(w[p + 4]) | uint32_t(w[p + 5]) << 8 | uint32_t(w[p + 6]) << 16 | uint32_t(w[p + 7]) << 24;
+            if (!std::memcmp(&w[p], "fmt ", 4) && p + 24 <= w.size()) { ch = w[p + 10]; bits = w[p + 22]; }
+            if (!std::memcmp(&w[p], "data", 4)) { dpos = p + 8; dlen = std::min<size_t>(len, w.size() - dpos); break; }
+            p += 8 + len + (len & 1);
+        }
+        if (bits != 16 || (ch != 1 && ch != 2) || !dpos) { std::fprintf(stderr, "%s: needs 16-bit PCM, mono or stereo (44.1 kHz)\n", audio_in_wav.c_str()); return 1; }
+        for (size_t p = 0; p + 2 * ch <= dlen; p += 2 * size_t(ch)) {
+            const int16_t l = int16_t(w[dpos + p] | w[dpos + p + 1] << 8), r = ch == 2 ? int16_t(w[dpos + p + 2] | w[dpos + p + 3] << 8) : l;
+            ain_data.push_back(l); ain_data.push_back(r);
+        }
+    }
+    uint64_t ain_pos = 0, ain_cyc = 0;       // frames fed so far; cycles accounted
+    auto feed_in = [&](uint64_t cycles) {
+        if (audio_in_wav.empty() && ain_hz <= 0) return;
+        ain_cyc += cycles;
+        const uint64_t due = ain_cyc * a4000::Board::kSampleRate / opt.cpu_hz;
+        std::vector<int16_t> f;
+        for (; ain_pos < due; ain_pos++) {
+            int16_t l = 0, r = 0;
+            if (ain_hz > 0) l = r = int16_t(std::lround(32767.0 * ain_amp * std::sin(6.283185307179586 * ain_hz * double(ain_pos) / a4000::Board::kSampleRate)));
+            else if (2 * ain_pos + 1 < ain_data.size()) { l = ain_data[2 * ain_pos]; r = ain_data[2 * ain_pos + 1]; }
+            f.push_back(l); f.push_back(r);
+        }
+        if (!f.empty()) board.audio_input(f.data(), f.size() / 2);
+    };
     auto run = [&](uint64_t n) {
         while (n) {
             if (dpm && dpm_after_ms > 0 && board.cycles() >= uint64_t(dpm_after_ms / 1000.0 * opt.cpu_hz)) { board.trace_dpm(true); dpm_after_ms = 0; }
-            const uint64_t s = std::min<uint64_t>(n, opt.cpu_hz / 100); board.run_cycles(s); n -= s; drain();
+            const uint64_t s = std::min<uint64_t>(n, opt.cpu_hz / 100); feed_in(s); board.run_cycles(s); n -= s; drain();
         }
     };
     const uint64_t total = uint64_t(seconds * opt.cpu_hz);

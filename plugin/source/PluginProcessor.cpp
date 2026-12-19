@@ -83,6 +83,9 @@ struct Processor::Engine {
     double enc_next = 0;                               // machine time of the next encoder step (the panel task reads every ~5.7 ms)
     uint64_t knob_release[5] = {};
     std::vector<float> fifo;                           // 44.1 kHz, interleaved stereo, not yet played
+    AdcIn adc;                                         // the host's audio input to the A/D converter's 44.1 kHz
+    std::vector<float> in_l, in_r;                     // this block's input (copied before the output overwrites the buffer)
+    std::vector<int16_t> in_pcm;
     juce::LagrangeInterpolator interp[2];
     // Multiple Audio Out: the AIEB1 on the board, its 8 outputs (AS1..AS6, DIGITAL L/R) as the fifo has the main pair (8 a frame,
     // always in step with it: zeros without the board), resampled alike
@@ -118,7 +121,8 @@ const char* const Processor::kAuxBusNames[kAuxBuses] = {"AS1-AS2", "AS3-AS4", "A
 
 juce::AudioProcessor::BusesProperties Processor::make_buses()
 {
-    auto b = BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true);
+    auto b = BusesProperties().withInput("Audio In", juce::AudioChannelSet::stereo(), false)   // the A/D converter (off until the host routes something in)
+                 .withOutput("Output", juce::AudioChannelSet::stereo(), true);
     for (const char* n : kAuxBusNames) b = b.withOutput(n, juce::AudioChannelSet::stereo(), false);   // (off until the host turns them on)
     return b;
 }
@@ -572,7 +576,8 @@ bool Processor::isBusesLayoutSupported(const BusesLayout& layouts) const
     if (layouts.getMainOutputChannelSet() != juce::AudioChannelSet::stereo()) return false;
     for (int b = 1; b < layouts.outputBuses.size(); b++)     // the AIEB1's pairs: stereo, or off
         if (!layouts.outputBuses[b].isDisabled() && layouts.outputBuses[b] != juce::AudioChannelSet::stereo()) return false;
-    return layouts.inputBuses.isEmpty();
+    if (layouts.inputBuses.size() > 1) return false;                // the audio input: off, mono or stereo
+    return layouts.inputBuses.isEmpty() || layouts.inputBuses[0].isDisabled() || layouts.inputBuses[0].size() <= 2;
 }
 
 void Processor::set_multi_out(bool on)
@@ -611,6 +616,19 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     if (!lock.owns_lock() || !eng_) { midi.clear(); silent(); return; }
     Engine& e = *eng_;
     apply_inputs(e);
+    // AUDIO IN: the host's input, to the board's A/D converter at 44.1 kHz.  Copied first: the input and the output share the host's buffer.
+    if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
+        auto ib = getBusBuffer(buffer, true, 0);
+        const int ic = ib.getNumChannels();
+        if (ic > 0 && ib.getNumSamples() == n) {
+            if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
+            e.in_l.assign(ib.getReadPointer(0), ib.getReadPointer(0) + n);
+            if (ic > 1) e.in_r.assign(ib.getReadPointer(1), ib.getReadPointer(1) + n); else e.in_r = e.in_l;
+            e.in_pcm.clear();
+            e.adc.process(e.in_l.data(), e.in_r.data(), n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
+            if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
+        }
+    } else if (e.adc.rate() > 0) e.adc.reset();         // (off: starts clean when it is routed again)
     // MIDI IN: the host's events, in order, each at its own sample of the block (below)
     std::vector<std::pair<int, std::string>>& events = e.events;
     events.clear();

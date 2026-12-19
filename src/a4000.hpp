@@ -129,6 +129,13 @@ public:
     // The AIEB1 I/O expansion board (src/aieb1.hpp) on the chips' serial outputs: fed every frame, its monitor mixed into the
     // sound above; its outputs in audio_take's aux with set_aux_out.  nullptr = none (the board is the caller's; it must outlive the Board or be taken away first).
     void set_aieb1(Aieb1 *board);
+    // The A/D input (the PCM1800 IC807 -> the SPF, IC11): 44.1 kHz stereo, interleaved signed 16-bit, as many frames as the host has
+    // recorded.  The machine takes one frame for each one it renders (while the firmware has the input DMA on), silence when none is
+    // queued.  Not in step with audio_take: the caller keeps the two balanced (the plug-in feeds each host block's frames just before it
+    // renders that block).
+    static constexpr int kInputLead = 16, kInputMax = 8192;
+    void audio_input(const int16_t *lr, size_t frames);
+    size_t audio_input_queued() const;
 
     uint64_t cycles() const;
     uint64_t disk_bytes() const;     // block data the FDC and the SPC moved so far (a load: a host may run the machine ahead; not the

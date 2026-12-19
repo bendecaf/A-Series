@@ -89,6 +89,12 @@ The window is the front panel and nothing else: the panel fills it edge to edge,
   the way the page draws them.
 
 **Mouse:** click the keys; drag or scroll on the encoders (a click pushes one); drag the knobs.
+**Audio input (0.7.0):** the plug-in has an optional stereo input, "Audio In" (off until the host routes something to it: a side-chain
+or input selector, depending on the host). It is the A/D converter of the unit: the REC pages (RECORD, the level meter, MONITOR) and sampling
+work from it (checked in the emulator: a sine recorded through RECORD plays back at the right pitch). The host's rate is converted to 44.1 kHz (a 32-lobe windowed sinc, pass band 0.454 fs); a mono input feeds both channels.
+**REC VOL** is the gain in front of the converter: unity at 12 o'clock (its default), +6 dB at full, off at zero; the converter clips at
+0 dBFS. The input only goes to the sampler's recording; whether the REC page's MONITOR plays it through the outputs has not been
+checked. `aseries_boot --audio-in F.wav` or `--audio-in-sine HZ[:AMP]` feeds the input in the command-line tool.
 **MIDI learn:** right-click an encoder and it blinks an amber ring. The first MIDI controller (channel + CC number) that sends a relative
 -1 / +1 is assigned to it once it has turned both ways, so turn the hardware encoder back and forth. The three usual relative codings are
 recognised (two's complement 01/7F, offset binary 41/3F, sign + magnitude 01/41) and a fast turn's larger counts are followed. An encoder that
@@ -124,7 +130,7 @@ From the top:
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.6.5". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.0". |
 
 **New disk size:**
 
@@ -498,7 +504,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.6.5` → `0.6.5`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.0` → `0.7.0`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):
@@ -612,7 +618,7 @@ Example: `--script "DISK,F5,E2:1,W500,M903C64,F6/1000,S:lcd.png"`.
 | CPU, kernel, console text | Done (the console hook at 0x1705F0 records the boot text) |
 | Model detection | A4000: nothing at 0x400000, so the firmware picks the A4000 names and logo (docs/FINDINGS.md 9) |
 | A5000 | The slave SH7043A runs 0475slv1, the dual-port memory with its two mailbox interrupts, the slave's SWP30B into the master's mixer: "SYNC NEGO DONE", 126 voices (16) |
-| Record input (SPF, 0x880000) | The REC pages and recording work; the input is silence for now (17) |
+| Record input (SPF, 0x880000) | Done: the host's audio input is the A/D converter's signal (17); the digital input is not emulated |
 | LCD | SED1335, 320 × 80: splash, main screens |
 | Front panel | 19 keys (3-row matrix at 0xA00000), 5 encoders (0xA00001 / 0xA00003), 14 button LEDs (0xB80000) (10) |
 | Settings EEPROM | 24LC32 on port E, kept between runs |

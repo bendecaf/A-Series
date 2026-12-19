@@ -345,14 +345,25 @@ struct Board::Impl {
     // 0x880000: the SPF gate array (IC11, D65636GF "SPF": two serial audio inputs, the A/D converter PCM1800 and the digital input, into a
     // FIFO read by DMA).  The REC page reads the input through it (level meter, record monitor); without it 0x170C46 waited forever for
     // the frame bit.  Registers (word): 0 data (FIFO), 2 and 4 control (0x880004 bit 3: DMA requests on), 6 status: bit 8 the frame clock,
-    // bit 1 FIFO empty.  The input is silence for now: every frame puts one stereo pair (two words) through the DMAC channel that reads 0x880000.
+    // bit 1 FIFO empty.  Every frame puts one stereo pair (two words, signed 16 bit, left first, big-endian as the CPU's bus) through the
+    // DMAC channel that reads 0x880000: the A/D converter's input (Board::audio_input, queued by the host), silence when none is queued.
     u16 spf_reg[4] = {};
     bool dbg_spf = std::getenv("A4K_SPF") != nullptr;
     uint64_t spf_words = 0;
+    std::deque<int16_t> ain;              // the A/D converter's frames waiting (L R ...), oldest first
+    bool ain_primed = false;              // a short lead is queued before the first frame goes in (see audio_input)
+    int16_t ain_last[2] = {};             // the last pair: an empty queue lets it die away instead of a click
     void spf_frame()
     {
-        if (!(spf_reg[2] & 8)) return;
-        uint8_t buf[4] = {};
+        int16_t s[2];                     // (the converter runs all the time: a frame is used up whether the DMA takes it or not, so the first
+                                          // frames of a recording are what is being played now, not what was queued while it was off)
+        if (ain.size() >= 2) { s[0] = ain[0]; s[1] = ain[1]; ain.pop_front(); ain.pop_front(); ain_last[0] = s[0]; ain_last[1] = s[1]; }
+        else {
+            ain_primed = false;
+            for (int c = 0; c < 2; c++) s[c] = ain_last[c] = int16_t(ain_last[c] * 7 / 8);
+        }
+        if (!(spf_reg[2] & 8)) return;    // DMA requests off
+        uint8_t buf[4] = {uint8_t(uint16_t(s[0]) >> 8), uint8_t(s[0]), uint8_t(uint16_t(s[1]) >> 8), uint8_t(s[1])};
         const int n = fdc_dma(buf, 4, true, 0x00880000);
         if (n > 0) spf_words += uint64_t(n / 2);
     }
@@ -1350,6 +1361,15 @@ int Board::sounding_voices() const { return p_->swp.sounding_voices() + (p_->sla
 int Board::slave_sounding_voices() const { return p_->slave ? p_->slave->swp.sounding_voices() : 0; }
 uint64_t Board::audio_frames() const { return p_->swp_frames; }
 void Board::set_aieb1(Aieb1 *board) { p_->aieb1 = board; }
+void Board::audio_input(const int16_t *lr, size_t frames)
+{
+    // A lead of a few frames goes in first when the queue ran dry, so the machine (which renders a little ahead of the host's block) finds
+    // a frame for each one it renders: 16 frames, 0.36 ms.
+    if (!p_->ain_primed) { p_->ain.insert(p_->ain.end(), size_t(2 * kInputLead), int16_t(0)); p_->ain_primed = true; }
+    p_->ain.insert(p_->ain.end(), lr, lr + 2 * frames);
+    if (p_->ain.size() > size_t(2 * kInputMax)) p_->ain.erase(p_->ain.begin(), p_->ain.begin() + long(p_->ain.size() - size_t(2 * kInputLead)));   // (the machine is not running: do not build up a delay)
+}
+size_t Board::audio_input_queued() const { return p_->ain.size() / 2; }
 void Board::set_output_mutes(bool on)
 {
     if (on == p_->mutes) return;

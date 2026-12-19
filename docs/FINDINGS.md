@@ -380,7 +380,14 @@ back; 0x880004 bit 3 turns DMA requests on), 6 status: bit 8 the frame clock, bi
 waits for bit 8 to go 1 then 0, then starts DMAC channel 0 (SAR 0x880000, external request, 124 words a block); with nothing at
 0x880000 it waited forever, which froze the emulator on the REC key.  The model: the registers, the frame bit from the cycle count,
 FIFO never empty, and one stereo pair of silence per sample through the DMAC channel.  The REC pages, the level meter and recording
-(knob 5 GO, knob 4 START, knob 5 FINISH) work; a real input source is still to do.
+(knob 5 GO, knob 4 START, knob 5 FINISH) work.
+
+**The input (0.7.0).**  `Board::audio_input` queues 44.1 kHz stereo frames; each frame the machine renders takes one pair from the queue
+(silence when it is empty, the last pair dying away at 7/8 a frame) and puts it through the DMAC channel as two words, signed 16 bit, left
+first.  Checked with the firmware (`aseries_boot --audio-in-sine 1000:A --script "REC,W1000,F2,W1500"`): the REC page's level meter
+rises 4 pixels for each doubling of A (A = 0.0625 .. 0.5; 1.0 reaches the top), so the words are signed, 16 bit and full scale at 0 dBFS.
+The converter runs whether or not the DMA is on (a frame is used up either way), so a recording starts with what is playing then.  Not
+modelled: the PCM1800's own filter, the digital input (DIRCCK / DIRCLD ...), the analogue gain of REC VOL beyond the plug-in's scaling.
 
 ## 18. Floppy speed (2026-11-16)
 

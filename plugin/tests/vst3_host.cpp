@@ -70,8 +70,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<juce::AudioPluginInstance> p = fmt.createInstanceFromDescription(d, rate, block, err);
     if (!p) { std::fprintf(stderr, "cannot create: %s\n", err.toRawUTF8()); return 1; }
     if (multi) p->enableAllBuses();
+    const double ain_hz = std::getenv("ASERIES_AUDIO_IN") ? std::atof(std::getenv("ASERIES_AUDIO_IN")) : 0;
     const int nch = multi ? p->getTotalNumOutputChannels() : 2;
-    if (!multi) p->setPlayConfigDetails(0, 2, rate, block);
+    long ain_n = 0;
+    auto fill_in = [&](juce::AudioBuffer<float>& b) {              // (the input and the output share the buffer: filled before each block)
+        if (ain_hz <= 0) return;
+        for (int i = 0; i < b.getNumSamples(); ++i, ++ain_n) {
+            const float v = 0.5f * float(std::sin(6.283185307179586 * ain_hz * double(ain_n) / rate));
+            for (int c = 0; c < std::min(2, b.getNumChannels()); ++c) b.setSample(c, i, v);
+        }
+    };
+    // ASERIES_AUDIO_IN=HZ: the plug-in's audio input on, a sine of that frequency (half of full scale) in it
+    if (ain_hz > 0) { if (p->getBusCount(true) < 1 || !p->getBus(true, 0)->enable(true)) { std::fprintf(stderr, "the plug-in has no audio input\n"); return 1; } }
+    else if (!multi) p->setPlayConfigDetails(0, 2, rate, block);
     p->prepareToPlay(rate, block);
     std::printf("output buses %d, channels %d:", p->getBusCount(false), p->getTotalNumOutputChannels());
     for (int b = 0; b < p->getBusCount(false); ++b)
@@ -196,6 +207,7 @@ int main(int argc, char** argv) {
             if (off >= pos && off < pos + block) midi.addEvent(juce::MidiMessage::noteOff(1, notes[k]), off - pos);
         }
         buf.clear();
+        fill_in(buf);
         p->processBlock(buf, midi);
         for (const auto m : midi) {
             ++midi_out;
