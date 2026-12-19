@@ -566,6 +566,175 @@ void test_processor_audio_input()
     check(monoDiff >= 100, "mono audio input drives REC level meter after re-enabling bus");
     check(monoOutPeak < 1e-4, "no dry mono input leaks into output buffer");
 
+    // Re-enable stereo Audio In for recording quality, REC MONITOR, PLAY ADInput, and A/D effects tests
+    check(proc.getBus(true, 0)->setCurrentLayout(juce::AudioChannelSet::stereo()), "re-enable Audio In as stereo");
+
+    int64_t capPhase = 0;
+    auto run_capture = [&](int blocks, double rate, int blockSize, float amp, std::vector<float>* capL,
+                           const juce::MidiMessage* midiAtStart = nullptr) {
+        juce::AudioBuffer<float> b(2, blockSize);
+        juce::MidiBuffer m;
+        double peak = 0.0;
+        for (int k = 0; k < blocks; ++k) {
+            for (int i = 0; i < blockSize; ++i) {
+                const float v = amp * float(std::sin(kTwoPi * 1000.0 * double(capPhase++) / rate));
+                b.setSample(0, i, v);
+                b.setSample(1, i, v);
+            }
+            m.clear();
+            if (k == 0 && midiAtStart) m.addEvent(*midiAtStart, 0);
+            proc.processBlock(b, m);
+            peak = std::max(peak, std::max(double(b.getMagnitude(0, 0, blockSize)), double(b.getMagnitude(1, 0, blockSize))));
+            if (capL) {
+                const float* p = b.getReadPointer(0);
+                capL->insert(capL->end(), p, p + blockSize);
+            }
+        }
+        return peak;
+    };
+    auto fit_1khz = [](const std::vector<float>& x, size_t offset, size_t count, double rate,
+                       double& ampOut, double& snrDbOut, double& maxStepOut) {
+        double a = 0.0, b = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const double ph = kTwoPi * 1000.0 * double(i) / rate;
+            a += double(x[offset + i]) * std::cos(ph);
+            b += double(x[offset + i]) * std::sin(ph);
+        }
+        a *= 2.0 / double(count);
+        b *= 2.0 / double(count);
+        ampOut = std::hypot(a, b);
+        double sig = 0.0, err = 0.0;
+        maxStepOut = 0.0;
+        for (size_t i = 0; i < count; ++i) {
+            const double ph = kTwoPi * 1000.0 * double(i) / rate;
+            const double est = a * std::cos(ph) + b * std::sin(ph);
+            const double d = double(x[offset + i]) - est;
+            sig += est * est;
+            err += d * d;
+            if (i > 0) maxStepOut = std::max(maxStepOut, std::fabs(double(x[offset + i]) - double(x[offset + i - 1])));
+        }
+        snrDbOut = 10.0 * std::log10(std::max(sig, 1e-18) / std::max(err, 1e-18));
+    };
+    auto enc = [&](int index, int delta, int settleBlocks = 40) {
+        proc.push({aseries::PanelEvent::Enc, index, delta});
+        run_capture(settleBlocks, kRate, kBlock, 0.0f, nullptr);
+    };
+    auto knob_push = [&](int index, int settleBlocks = 60) {
+        proc.push({aseries::PanelEvent::KnobPush, index, 0});
+        run_capture(settleBlocks, kRate, kBlock, 0.0f, nullptr);
+    };
+
+    // 5. REC MONITOR pass-through (48 kHz and 96 kHz): OFF -> ON -> 96 kHz -> OFF
+    press(0);   // F1 (REC-Record)
+    const double monOffPeak = run_capture(30, kRate, kBlock, 0.5f, nullptr);
+    check(monOffPeak < 1e-4, "REC MONITOR OFF stays silent");
+
+    knob_push(1, 50);   // KNOB2 -> MONITOR ON
+    run_capture(20, kRate, kBlock, 0.5f, nullptr);   // let onset ramp settle
+    std::vector<float> mon48;
+    const double mon48Peak = run_capture(30, kRate, kBlock, 0.5f, &mon48);
+    double mon48Amp = 0, mon48Snr = 0, mon48Step = 0;
+    fit_1khz(mon48, 0, std::min<size_t>(mon48.size(), 4096), kRate, mon48Amp, mon48Snr, mon48Step);
+    std::printf("  REC MONITOR 48kHz: peak=%.4f amp1k=%.4f SNR=%.1f dB maxStep=%.5f\n",
+                mon48Peak, mon48Amp, mon48Snr, mon48Step);
+    check(mon48Peak >= 0.02 && mon48Snr >= 45.0, "REC MONITOR ON passes clean 1 kHz sine at 48 kHz");
+
+    // Switch host to 96 kHz while REC MONITOR is ON
+    proc.prepareToPlay(96000.0, 256);
+    capPhase = 0;
+    run_capture(40, 96000.0, 256, 0.5f, nullptr);
+    std::vector<float> mon96;
+    const double mon96Peak = run_capture(40, 96000.0, 256, 0.5f, &mon96);
+    double mon96Amp = 0, mon96Snr = 0, mon96Step = 0;
+    fit_1khz(mon96, 0, std::min<size_t>(mon96.size(), 4096), 96000.0, mon96Amp, mon96Snr, mon96Step);
+    std::printf("  REC MONITOR 96kHz: peak=%.4f amp1k=%.4f SNR=%.1f dB maxStep=%.5f\n",
+                mon96Peak, mon96Amp, mon96Snr, mon96Step);
+    check(mon96Peak >= 0.02 && mon96Snr >= 45.0, "REC MONITOR ON passes clean 1 kHz sine at 96 kHz");
+
+    proc.prepareToPlay(kRate, kBlock);
+    capPhase = 0;
+    knob_push(1, 50);   // KNOB2 -> MONITOR OFF
+    const double monBackOffPeak = run_capture(30, kRate, kBlock, 0.5f, nullptr);
+    check(monBackOffPeak < 1e-4, "REC MONITOR returns to silence when toggled OFF");
+
+    // 6. Recording quality at 48 kHz through Processor::processBlock (no 64-sample zero-holes or aliasing)
+    knob_push(4, 50);   // KNOB5 (>GO) -> Standby
+    knob_push(3, 10);   // KNOB4 (>START) -> Recording
+    run_capture(80, kRate, kBlock, 0.5f, nullptr);   // ~0.8 s of clean 1 kHz sine at 48 kHz
+    knob_push(4, 80);   // KNOB5 (>FINISH) -> finalize sample into Program 001
+    press(9);           // PLAY
+    const auto noteOn = juce::MidiMessage::noteOn(1, 60, uint8_t(100));
+    std::vector<float> recPlay;
+    run_capture(40, kRate, kBlock, 0.0f, &recPlay, &noteOn);
+    double recAmp = 0, recSnr = 0, recStep = 0;
+    const size_t recOff = std::min<size_t>(recPlay.size() / 2, 4800);
+    fit_1khz(recPlay, recOff, 4096, kRate, recAmp, recSnr, recStep);
+    const double expRecStep = recAmp * kTwoPi * 1000.0 / kRate;
+    std::printf("  Recorded playback 48kHz: amp1k=%.4f SNR=%.1f dB maxStep=%.5f (expected ~%.5f)\n",
+                recAmp, recSnr, recStep, expRecStep);
+    check(recAmp >= 0.02 && recSnr >= 45.0 && recStep <= expRecStep * 1.35,
+          "recorded 1 kHz sine at 48 kHz plays back cleanly without zero-holes or aliasing");
+    const auto noteOff = juce::MidiMessage::noteOff(1, 60);
+    run_capture(40, kRate, kBlock, 0.0f, nullptr, &noteOff);
+
+    // 7. PLAY > SETUP > ADInput + Master Ef2 (LoFi) + Slave Ef4 (A5000) pass-through
+    const double playOffPeak = run_capture(30, kRate, kBlock, 0.5f, nullptr);
+    check(playOffPeak < 1e-4, "PLAY mode stays silent with ADInput OFF");
+
+    press(3);           // F4 (PLAY-EfSetupA)
+    enc(0, 1, 30);      // select Effect 2
+    enc(1, 15, 50);     // Effect 2 -> 015/LoFi
+    press(4);           // F5 (PLAY-SETUP)
+    enc(0, 1, 40);      // PLAY-ADInput row 1
+    enc(1, 1, 60);      // ADInput = on (Output1 = StereoOut)
+    run_capture(20, kRate, kBlock, 0.5f, nullptr);   // settle onset ramp
+    std::vector<float> adDry;
+    const double adDryPeak = run_capture(30, kRate, kBlock, 0.5f, &adDry);
+    double adDryAmp = 0, adDrySnr = 0, adDryStep = 0;
+    fit_1khz(adDry, 0, std::min<size_t>(adDry.size(), 4096), kRate, adDryAmp, adDrySnr, adDryStep);
+    std::printf("  PLAY ADInput StereoOut: peak=%.4f amp1k=%.4f SNR=%.1f dB\n", adDryPeak, adDryAmp, adDrySnr);
+    check(adDryPeak >= 0.02 && adDrySnr >= 45.0, "PLAY-ADInput ON routes clean 1 kHz sine to StereoOut");
+
+    enc(0, 1, 30);      // row 2 (Output1)
+    enc(1, 7, 60);      // Output1 -> E2-LoFi (Master SWP30B effect)
+    run_capture(20, kRate, kBlock, 0.5f, nullptr);
+    std::vector<float> adEf2;
+    const double adEf2Peak = run_capture(30, kRate, kBlock, 0.5f, &adEf2);
+    std::printf("  PLAY ADInput E2-LoFi: peak=%.4f (vs dry %.4f)\n", adEf2Peak, adDryPeak);
+    check(adEf2Peak > adDryPeak * 1.8, "PLAY-ADInput routed to Master Ef2 applies LoFi effect");
+
+    enc(1, 2, 60);      // Output1 -> E4-Through (Slave SWP30B effect on A5000)
+    run_capture(20, kRate, kBlock, 0.5f, nullptr);
+    std::vector<float> adEf4;
+    const double adEf4Peak = run_capture(30, kRate, kBlock, 0.5f, &adEf4);
+    double adEf4Amp = 0, adEf4Snr = 0, adEf4Step = 0;
+    fit_1khz(adEf4, 0, std::min<size_t>(adEf4.size(), 4096), kRate, adEf4Amp, adEf4Snr, adEf4Step);
+    std::printf("  PLAY ADInput E4-Through (slave): peak=%.4f amp1k=%.4f SNR=%.1f dB\n", adEf4Peak, adEf4Amp, adEf4Snr);
+    check(adEf4Peak >= 0.02 && adEf4Snr >= 45.0, "PLAY-ADInput routed to Slave Ef4 crosses Master->Slave->Master cleanly");
+
+    enc(0, -1, 30);
+    enc(1, -1, 50);     // ADInput = off
+    const double adBackOffPeak = run_capture(30, kRate, kBlock, 0.5f, nullptr);
+    check(adBackOffPeak < 1e-4, "PLAY-ADInput returns to silence when turned OFF");
+
+    // 8. REC > EFFECT (1>2>3 with 011/Noisy) + REC MONITOR ON
+    press(11);          // REC
+    press(3);           // F4 (REC-EfSetup)
+    enc(3, 1, 40);      // Rec Effect ON/OFF = on
+    enc(0, 1, 30);      // select Effect 2
+    enc(1, 5, 50);      // Effect 2 -> 011/Noisy
+    press(0);           // F1 (REC-Record)
+    knob_push(1, 50);   // KNOB2 -> MONITOR ON
+    run_capture(20, kRate, kBlock, 0.5f, nullptr);
+    std::vector<float> recEfMon;
+    const double recEfMonPeak = run_capture(30, kRate, kBlock, 0.5f, &recEfMon);
+    double recEfAmp = 0, recEfSnr = 0, recEfStep = 0;
+    fit_1khz(recEfMon, 0, std::min<size_t>(recEfMon.size(), 4096), kRate, recEfAmp, recEfSnr, recEfStep);
+    std::printf("  REC-EFFECT (Noisy) + MONITOR ON: peak=%.4f SNR1k=%.1f dB (dry mon peak=%.4f)\n",
+                recEfMonPeak, recEfSnr, mon48Peak);
+    check(recEfMonPeak > mon48Peak * 1.4 && recEfSnr < 40.0,
+          "REC-EFFECT applies live effect to monitored A/D pass-through");
+
     proc.releaseResources();
 }
 
