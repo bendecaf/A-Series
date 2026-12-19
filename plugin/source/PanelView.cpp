@@ -76,6 +76,7 @@ Axis lcd_axis(int px, int dots)
 struct PanelView::Impl {
     look::Colours lc = look::lcd({}), fc = look::browser({50, 100, true});   // the displays' colours (Settings)
     uint32_t look_seen = ~0u;
+    int learn_seen = -1;                                // the encoder in MIDI learn that was last drawn
     Processor& proc;
     PanelView& view;
     std::unique_ptr<lunasvg::Document> art;
@@ -577,6 +578,8 @@ void PanelView::timerCallback()
     if (m.out.lcd_seq != m.lcd_seq || st != m.st) { m.st = st; m.lcd_seq = m.out.lcd_seq; m.render_lcd(); dirty = true; }
     m.status = status;
     if (m.stale()) dirty = true;
+    m.proc.flush_enc_midi();
+    if (const int le = m.proc.enc_midi.learning(); le != m.learn_seen || le >= 0) { m.learn_seen = le; dirty = true; }   // (the ring blinks)
     if (const Settings set = m.proc.settings(); int(set.a5000) != m.art_model || set.floppy_lib != m.lib_seen) {
         if (int(set.a5000) != m.art_model) m.load_art(set.a5000);
         if (set.floppy_lib != m.lib_seen) { m.lib_seen = set.floppy_lib; m.refresh_list(true); }
@@ -675,6 +678,10 @@ void PanelView::paint(juce::Graphics& g)
         auto dot = juce::Point<float>(c.x, c.y - 11.75f * m.s).transformedBy(rot);
         g.setColour(juce::Colour(0xFFCC3333));
         g.fillEllipse(dot.x - 0.5f * m.s, dot.y - 0.5f * m.s, 1.0f * m.s, 1.0f * m.s);
+        if (m.proc.enc_midi.learning() == i && (juce::Time::getMillisecondCounter() / 350) % 2 == 0) {   // MIDI learn: waiting for a controller
+            g.setColour(juce::Colour(0xFFFFB000));
+            g.drawEllipse(c.x - ks * 0.5f, c.y - ks * 0.5f, ks, ks, 1.6f * m.s);
+        }
     }
     // the volume knobs: 0..300 degrees
     const double v[2] = {m.proc.master_vol.load(), m.proc.rec_vol.load()};
@@ -697,7 +704,15 @@ void PanelView::mouseDown(const juce::MouseEvent& e)
     m.drag_y0 = e.position.y;
     m.drag_acc = 0;
     if (int i = m.hit_key(u); i >= 0) { m.drag = Impl::Drag::Key; m.drag_i = i; m.key(i, true); return; }
-    if (int i = m.hit_enc(u); i >= 0) { m.drag = Impl::Drag::Enc; m.drag_i = i; return; }
+    if (int i = m.hit_enc(u); i >= 0) {
+        if (e.mods.isPopupMenu()) {                       // right-click: MIDI learn (shift: forget the assignment)
+            if (e.mods.isShiftDown()) m.proc.enc_midi.clear(i); else m.proc.enc_midi.toggle_learn(i);
+            m.drag = Impl::Drag::None;
+            repaint();
+            return;
+        }
+        m.drag = Impl::Drag::Enc; m.drag_i = i; return;
+    }
     if (int i = m.hit_pot(u); i >= 0) { m.drag = Impl::Drag::Pot; m.drag_i = i; return; }
     if (int i = m.hit_fbkey(u); i >= 0) {
         m.drag = Impl::Drag::FbKey; m.drag_i = i; m.fb_down = i;

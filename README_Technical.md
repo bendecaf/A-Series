@@ -89,6 +89,11 @@ The window is the front panel and nothing else: the panel fills it edge to edge,
   the way the page draws them.
 
 **Mouse:** click the keys; drag or scroll on the encoders (a click pushes one); drag the knobs.
+**MIDI learn:** right-click an encoder and it blinks an amber ring. The first MIDI controller (channel + CC number) that sends a relative
+-1 / +1 is assigned to it once it has turned both ways, so turn the hardware encoder back and forth. The three usual relative codings are
+recognised (two's complement 01/7F, offset binary 41/3F, sign + magnitude 01/41) and a fast turn's larger counts are followed. An encoder that
+had the same channel + CC is unassigned, and the controller no longer reaches the sampler. Right-click again cancels; shift + right-click forgets
+the assignment. Assignments are kept in the settings file (all instances and projects share them).
 
 **Keyboard:**
 
@@ -119,7 +124,7 @@ From the top:
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.6.3". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.6.4". |
 
 **New disk size:**
 
@@ -493,7 +498,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.6.3` → `0.6.3`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.6.4` → `0.6.4`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):

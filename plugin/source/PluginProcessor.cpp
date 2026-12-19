@@ -187,6 +187,8 @@ void Processor::load_settings()
     s.fast_load = pf.getBoolValue("fast_load", true);
     s.multi_out = pf.getBoolValue("multi_out", false);
     s.dac_model = pf.getBoolValue("dac_model", true);
+    s.enc_midi = pf.getValue("enc_midi");
+    enc_midi.load(s.enc_midi.toStdString());
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
@@ -210,8 +212,16 @@ void Processor::save_settings()
     pf.setValue("fast_load", s.fast_load);
     pf.setValue("multi_out", s.multi_out);
     pf.setValue("dac_model", s.dac_model);
+    pf.setValue("enc_midi", s.enc_midi);
     pf.setValue("floppy_library", s.floppy_lib.joinIntoString("\n"));
     pf.saveIfNeeded();
+}
+
+void Processor::flush_enc_midi()
+{
+    if (!enc_midi.take_dirty()) return;
+    { std::lock_guard<std::mutex> l(settings_m_); settings_.enc_midi = juce::String(enc_midi.save()); }
+    save_settings();
 }
 
 Settings Processor::settings() const
@@ -227,6 +237,7 @@ void Processor::set_settings(const Settings& s, bool reboot)
         std::lock_guard<std::mutex> l(settings_m_);
         old = settings_;
         settings_ = s;
+        settings_.enc_midi = juce::String(enc_midi.save());   // (the learn is not the dialog's)
     }
     dac_model_ = s.dac_model;                          // (the audio thread switches at its next block)
     save_settings();
@@ -603,11 +614,15 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
     // MIDI IN: the host's events, in order, each at its own sample of the block (below)
     std::vector<std::pair<int, std::string>>& events = e.events;
     events.clear();
+    int enc_d[EncMidi::kEnc] = {};
     for (const auto m : midi) {
         const auto msg = m.getMessage();
+        // a controller learned by an encoder (or being learned) turns it and does not reach the sampler
+        if (msg.isController() && enc_midi.process(msg.getChannel() - 1, msg.getControllerNumber(), msg.getControllerValue(), enc_d)) continue;
         if (msg.isSysEx() || msg.getRawDataSize() > 0)
             events.emplace_back(m.samplePosition, std::string(reinterpret_cast<const char*>(msg.getRawData()), size_t(msg.getRawDataSize())));
     }
+    for (int i = 0; i < EncMidi::kEnc; i++) e.enc_q[i] += enc_d[i];
     midi.clear();
     if (fast_now(e)) {                                 // loading: the keeper thread runs the machine ahead; silence meanwhile
         for (const auto& ev : events) e.board->serial_input(ev.second, 0);
@@ -1155,6 +1170,7 @@ juce::String Processor::folder_writeback_now()
 
 void Processor::getStateInformation(juce::MemoryBlock& dest)
 {
+    flush_enc_midi();
     juce::ValueTree t("ASeries");
     t.setProperty("master", master_vol.load(), nullptr);
     t.setProperty("rec", rec_vol.load(), nullptr);

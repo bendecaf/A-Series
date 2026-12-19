@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "DacModel.h"
+#include "EncMidi.h"
 #include "Media.h"
 
 namespace a4000 { class Board; }
@@ -45,6 +46,7 @@ struct Settings {
     bool multi_out = false;                            // Multiple Audio Out: what a new instance starts with (the last choice)
     bool dac_model = true;                             // the output DACs modelled (DacModel.h): their filter and analogue stage
                                                        // to the host's rate, and the board's output mutes; off: the plain resampler
+    juce::String enc_midi;                             // the encoders' MIDI learn (EncMidi::save)
     juce::StringArray floppy_lib;                      // the Floppy Manager's library: images inserted from anywhere (the browser's RECENT)
 };
 
@@ -253,6 +255,10 @@ private:
     // pair and the 10 aux channels (in step) through one filter
     static constexpr int kDacChannels = 12;
     std::atomic<bool> dac_model_{true};
+public:
+    EncMidi enc_midi;                                  // right-click an encoder: MIDI learn (EncMidi.h); the panel starts it
+    void flush_enc_midi();                             // (message thread) a new assignment goes into the settings file
+private:
     dacmodel::Resampler dac_;
     const void* dac_eng_ = nullptr;                    // the engine dac_ last ran for (a new one: its history cleared)
     bool dac_was_on_ = false;
