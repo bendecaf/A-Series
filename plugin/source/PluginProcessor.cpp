@@ -84,7 +84,6 @@ struct Processor::Engine {
     uint64_t knob_release[5] = {};
     std::vector<float> fifo;                           // 44.1 kHz, interleaved stereo, not yet played
     AdcIn adc;                                         // the host's audio input to the A/D converter's 44.1 kHz
-    std::vector<float> in_l, in_r;                     // this block's input (copied before the output overwrites the buffer)
     std::vector<int16_t> in_pcm;
     juce::LagrangeInterpolator interp[2];
     // Multiple Audio Out: the AIEB1 on the board, its 8 outputs (AS1..AS6, DIGITAL L/R) as the fifo has the main pair (8 a frame,
@@ -163,6 +162,8 @@ static juce::PropertiesFile::Options settings_options()
 // the settings file's folder; before m40 (when the project was A5005) the A5005 folder beside it: copied over once
 juce::File Processor::settings_dir()
 {
+    if (const char* env = std::getenv("ASERIES_SETTINGS_DIR"); env && *env)
+        return juce::File(juce::String::fromUTF8(env));
     const juce::File dir = settings_options().getDefaultFile().getParentDirectory(), old = dir.getSiblingFile("A5005");
     if (!dir.isDirectory() && old.isDirectory() && old.copyDirectoryTo(dir)) {
         const juce::File was = dir.getChildFile("A5005.settings");
@@ -173,8 +174,8 @@ juce::File Processor::settings_dir()
 
 void Processor::load_settings()
 {
-    settings_dir();                                    // (moved over from A5005 the first time)
-    juce::PropertiesFile pf(settings_options());
+    const juce::File sf = settings_dir().getChildFile("A-Series.settings");   // (moved over from A5005 the first time)
+    juce::PropertiesFile pf(sf, settings_options());
     Settings s;
     s.fw_folder = pf.getValue("fw_folder");
     s.library = pf.getValue("library");
@@ -203,7 +204,7 @@ void Processor::load_settings()
 
 void Processor::save_settings()
 {
-    juce::PropertiesFile pf(settings_options());
+    juce::PropertiesFile pf(settings_dir().getChildFile("A-Series.settings"), settings_options());
     const Settings s = settings();
     pf.setValue("fw_folder", s.fw_folder);
     pf.setValue("library", s.library);
@@ -578,7 +579,9 @@ bool Processor::isBusesLayoutSupported(const BusesLayout& layouts) const
     for (int b = 1; b < layouts.outputBuses.size(); b++)     // the AIEB1's pairs: stereo, or off
         if (!layouts.outputBuses[b].isDisabled() && layouts.outputBuses[b] != juce::AudioChannelSet::stereo()) return false;
     if (layouts.inputBuses.size() > 1) return false;                // the audio input: off, mono or stereo
-    return layouts.inputBuses.isEmpty() || layouts.inputBuses[0].isDisabled() || layouts.inputBuses[0].size() <= 2;
+    if (layouts.inputBuses.isEmpty()) return true;
+    const auto& in = layouts.inputBuses[0];
+    return in.isDisabled() || in == juce::AudioChannelSet::mono() || in == juce::AudioChannelSet::stereo();
 }
 
 void Processor::set_multi_out(bool on)
@@ -590,26 +593,46 @@ void Processor::set_multi_out(bool on)
     set_settings(s, false);
 }
 
+void Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+#if JucePlugin_IsSynth
+    buffer.clear();
+#else
+    const int n = buffer.getNumSamples();
+    const int nch = buffer.getNumChannels();
+    const bool hasIn = getBusCount(true) > 0 && getBus(true, 0)->isEnabled();
+    const int ic = hasIn ? getChannelCountOfBus(true, 0) : 0;
+    const int oc = getBusCount(false) > 0 ? getChannelCountOfBus(false, 0) : 0;
+    if (n <= 0 || nch <= 0 || ic <= 0 || oc <= 0 || ic > nch || oc > nch) {
+        buffer.clear();
+    } else {
+        auto ib = getBusBuffer(buffer, true, 0);
+        auto ob = getBusBuffer(buffer, false, 0);
+        const float* in0 = ib.getReadPointer(0);
+        const float* in1 = ic > 1 ? ib.getReadPointer(1) : in0;
+        float* out0 = ob.getWritePointer(0);
+        float* out1 = oc > 1 ? ob.getWritePointer(1) : nullptr;
+        if (out0 != in0) std::memmove(out0, in0, size_t(n) * sizeof(float));
+        if (out1 && out1 != in1) std::memmove(out1, in1, size_t(n) * sizeof(float));
+        for (int c = 0; c < nch; ++c) {
+            float* ch = buffer.getWritePointer(c);
+            if (ch != out0 && ch != out1) buffer.clear(c, 0, n);
+        }
+    }
+#endif
+    midi.clear();
+    au_last_[0] = au_last_[1] = 0.0f;
+    au_hold_until_ = 0;
+    au_quiet_ = true;
+}
+
 void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals nd;
     last_block_ms_ = now_ms();
     const int n = buffer.getNumSamples();
     const int nch = buffer.getNumChannels();
-    // AUDIO IN: the host's input shares this buffer with the output, so it is taken out BEFORE the buffer is cleared (cleared first, the
-    // board's A/D converter only ever heard silence).  Only the main input bus (bus 0) is read, and only when the host has it enabled.
-    host_in_ch_ = 0;
-    if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
-        auto ib = getBusBuffer(buffer, true, 0);
-        const int ic = ib.getNumChannels();
-        if (ic > 0 && ib.getNumSamples() == n) {
-            host_in_l_.assign(ib.getReadPointer(0), ib.getReadPointer(0) + n);
-            if (ic > 1) host_in_r_.assign(ib.getReadPointer(1), ib.getReadPointer(1) + n); else host_in_r_ = host_in_l_;
-            host_in_ch_ = ic;
-        }
-    }
-    buffer.clear();
-    if (n <= 0 || nch <= 0) { midi.clear(); return; }
+    if (n <= 0 || nch <= 0) { buffer.clear(); midi.clear(); return; }
     const int ramp = std::max(1, int(host_rate_ * 0.005));   // 5 ms each way
     // A block with no sound (the machine loading or busy elsewhere): the sound fades out from its last sample instead of stopping
     // at once, and comes back with a fade-in from where it starts again (a click each way otherwise)
@@ -626,16 +649,23 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         }
     };
     std::unique_lock<std::mutex> lock(eng_m_, std::try_to_lock);
-    if (!lock.owns_lock() || !eng_) { midi.clear(); silent(); return; }
+    if (!lock.owns_lock() || !eng_) { buffer.clear(); midi.clear(); silent(); return; }
     Engine& e = *eng_;
     apply_inputs(e);
-    // AUDIO IN: the host's input (copied above), to the board's A/D converter at 44.1 kHz.
-    if (host_in_ch_ > 0) {
-        if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
-        e.in_pcm.clear();
-        e.adc.process(host_in_l_.data(), host_in_r_.data(), n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
-        if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
+    // AUDIO IN: the host's input, to the board's A/D converter at 44.1 kHz.  Read before buffer.clear(): input and output share buffer.
+    if (getBusCount(true) > 0 && getBus(true, 0)->isEnabled()) {
+        const int ic = getChannelCountOfBus(true, 0);
+        if (ic > 0 && ic <= nch) {
+            auto ib = getBusBuffer(buffer, true, 0);
+            if (std::fabs(e.adc.rate() - host_rate_) > 1e-6) e.adc.prepare(host_rate_);
+            const float* l = ib.getReadPointer(0);
+            const float* r = ic > 1 ? ib.getReadPointer(1) : l;
+            e.in_pcm.clear();
+            e.adc.process(l, r, n, float(std::min(2.0, 2.0 * rec_vol.load())), e.in_pcm);   // REC VOL: unity at its default, 12 o'clock
+            if (!e.in_pcm.empty()) e.board->audio_input(e.in_pcm.data(), e.in_pcm.size() / 2);
+        }
     } else if (e.adc.rate() > 0) e.adc.reset();         // (off: starts clean when it is routed again)
+    buffer.clear();
     // MIDI IN: the host's events, in order, each at its own sample of the block (below)
     std::vector<std::pair<int, std::string>>& events = e.events;
     events.clear();

@@ -11,6 +11,10 @@
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#ifdef HAS_CLAP_JUCE_EXTENSIONS
+#include <clap-juce-extensions/clap-juce-extensions.h>
+#endif
+
 #include "LcdLook.h"
 
 #include <array>
@@ -64,7 +68,12 @@ struct PanelEvent {
     int a = 0, b = 0;                                  // Key: code 0..18, down; Enc: index, delta; KnobPush: index
 };
 
-class Processor : public juce::AudioProcessor {
+class Processor : public juce::AudioProcessor,
+                  private juce::VST3ClientExtensions
+#ifdef HAS_CLAP_JUCE_EXTENSIONS
+                , public clap_juce_extensions::clap_juce_audio_processor_capabilities
+#endif
+{
 public:
     Processor();
     ~Processor() override;
@@ -74,6 +83,12 @@ public:
     void releaseResources() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    juce::VST3ClientExtensions* getVST3ClientExtensions() override { return this; }
+    bool getPluginHasMainInput() const override { return !JucePlugin_IsSynth; }   // VST3: kAux (sidechain) on instrument, kMain on A-Series FX
+#ifdef HAS_CLAP_JUCE_EXTENSIONS
+    bool isInputMain(int) override { return !JucePlugin_IsSynth; }                // CLAP: aux on instrument, main on A-Series FX
+#endif
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "A-Series"; }
@@ -209,8 +224,6 @@ private:
     // the audio thread's own: the sound around blocks with no sound (fade out from the last sample, back in where it starts again)
     bool au_quiet_ = false;
     float au_last_[2] = {};
-    std::vector<float> host_in_l_, host_in_r_;         // the host's Audio In of this block, copied before buffer.clear() (the input and output share the buffer)
-    int host_in_ch_ = 0;                                // 0: the bus is off or carries nothing
     int au_fade_in_ = 0;
     bool au_fade_wait_ = false;
     double au_hold_until_ = 0;
