@@ -65,6 +65,10 @@ target_link_libraries(aseries PRIVATE a4000board Threads::Threads ${CMAKE_DL_LIB
 if(WIN32)
   target_link_libraries(aseries PRIVATE ws2_32 winmm ole32)
 endif()
+if(APPLE)
+  # audio_out.cpp drives CoreAudio directly (AudioComponent / AudioUnit / AudioObject calls)
+  target_link_libraries(aseries PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
+endif()
 
 # tests: ctest --test-dir build
 enable_testing()

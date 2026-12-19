@@ -40,7 +40,7 @@ else()
   FetchContent_MakeAvailable(juce)
 endif()
 
-set(ASERIES_VERSION 0.6.2)                          # (a release tag v0.6.3 sets it: .github/workflows/plugins.yml)
+set(ASERIES_VERSION 0.6.3)                          # (a release tag v0.6.4 sets it: .github/workflows/plugins.yml)
 set(ASERIES_HOMEPAGE "https://github.com/sneak-thief/A-Series" CACHE STRING "the page Settings links to (A-Series on GitHub)")
 
 juce_add_plugin(ASeries
