@@ -101,9 +101,12 @@ struct PanelView::Impl {
     bool set_down = false, rocker_down = false;
     float enc_ang[5] = {};
     // dragging
+    static constexpr float kDragThresholdPx = 3.0f;
+    static constexpr float kEncStepPx = 8.0f;
     enum class Drag { None, Key, Enc, Pot, FbKey, SetKey, Rocker, List } drag = Drag::None;
     int drag_i = -1;
-    float drag_y0 = 0, drag_acc = 0;
+    juce::Point<float> drag_start{};
+    float drag_y = 0, drag_acc = 0;
     bool dragged = false;
     juce::String status;                                // the processor's status text (not running)
     juce::String note;                                  // the browser footer's message
@@ -549,6 +552,7 @@ struct PanelView::Impl {
     }
     void enc(int i, int d)
     {
+        if (drag == Drag::Enc) dragged = true;
         proc.push({PanelEvent::Enc, i, d});
         enc_ang[i] += 22.5f * float(d);
         view.repaint();
@@ -699,19 +703,22 @@ void PanelView::paint(juce::Graphics& g)
 void PanelView::mouseDown(const juce::MouseEvent& e)
 {
     Impl& m = *m_;
-    grabKeyboardFocus();
+    if (isShowing()) grabKeyboardFocus();
     const auto u = m.unit(e.position);
+    m.drag = Impl::Drag::None;
+    m.drag_i = -1;
     m.dragged = false;
-    m.drag_y0 = e.position.y;
+    m.drag_start = e.position;
+    m.drag_y = e.position.y;
     m.drag_acc = 0;
     if (int i = m.hit_key(u); i >= 0) { m.drag = Impl::Drag::Key; m.drag_i = i; m.key(i, true); return; }
     if (int i = m.hit_enc(u); i >= 0) {
         if (e.mods.isPopupMenu()) {                       // right-click: MIDI learn (shift: forget the assignment)
             if (e.mods.isShiftDown()) m.proc.enc_midi.clear(i); else m.proc.enc_midi.toggle_learn(i);
-            m.drag = Impl::Drag::None;
             repaint();
             return;
         }
+        if (!e.mods.isLeftButtonDown()) return;
         m.drag = Impl::Drag::Enc; m.drag_i = i; return;
     }
     if (int i = m.hit_pot(u); i >= 0) { m.drag = Impl::Drag::Pot; m.drag_i = i; return; }
@@ -741,18 +748,16 @@ void PanelView::mouseDown(const juce::MouseEvent& e)
 void PanelView::mouseDrag(const juce::MouseEvent& e)
 {
     Impl& m = *m_;
-    const float dy = e.position.y - m.drag_y0;
-    if (std::abs(dy) > 3) m.dragged = true;
+    if (e.position.getDistanceFrom(m.drag_start) > Impl::kDragThresholdPx) m.dragged = true;
     if (m.drag == Impl::Drag::Enc) {
-        m.drag_acc += -(e.position.y - m.drag_y0);
-        m.drag_y0 = e.position.y;
-        const float step = 8;
-        while (m.drag_acc >= step) { m.enc(m.drag_i, 1); m.drag_acc -= step; }
-        while (m.drag_acc <= -step) { m.enc(m.drag_i, -1); m.drag_acc += step; }
+        m.drag_acc += m.drag_y - e.position.y;
+        m.drag_y = e.position.y;
+        while (m.drag_acc >= Impl::kEncStepPx) { m.enc(m.drag_i, 1); m.drag_acc -= Impl::kEncStepPx; }
+        while (m.drag_acc <= -Impl::kEncStepPx) { m.enc(m.drag_i, -1); m.drag_acc += Impl::kEncStepPx; }
     } else if (m.drag == Impl::Drag::Pot) {
         auto& pot = m.drag_i == 0 ? m.proc.master_vol : m.proc.rec_vol;
-        pot = std::clamp(pot.load() + double(m.drag_y0 - e.position.y) / 120.0, 0.0, 1.0);
-        m.drag_y0 = e.position.y;
+        pot = std::clamp(pot.load() + double(m.drag_y - e.position.y) / 120.0, 0.0, 1.0);
+        m.drag_y = e.position.y;
         repaint();
     }
 }
@@ -763,7 +768,10 @@ void PanelView::mouseUp(const juce::MouseEvent& e)
     const auto u = m.unit(e.position);
     switch (m.drag) {
     case Impl::Drag::Key: m.key(m.drag_i, false); break;
-    case Impl::Drag::Enc: if (!m.dragged) m.proc.push({PanelEvent::KnobPush, m.drag_i, 0}); break;   // a click: the encoder's push
+    case Impl::Drag::Enc:
+        if (!m.dragged && e.position.getDistanceFrom(m.drag_start) <= Impl::kDragThresholdPx)
+            m.proc.push({PanelEvent::KnobPush, m.drag_i, 0});   // a direct click: the encoder's push
+        break;
     case Impl::Drag::FbKey: m.fb_down = -1; repaint(); break;
     case Impl::Drag::SetKey:
         m.set_down = false; repaint();
@@ -776,6 +784,7 @@ void PanelView::mouseUp(const juce::MouseEvent& e)
     default: break;
     }
     m.drag = Impl::Drag::None;
+    m.drag_i = -1;
 }
 
 void PanelView::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
@@ -816,7 +825,7 @@ bool PanelView::keyStateChanged(bool isKeyDown)
     if (isKeyDown) return false;
     static const char* map = "123456CASPERDU";
     for (size_t i = 0; i < m.ks.size(); i++)
-        if (m.down[i] && m.drag_i != int(i)) {
+        if (m.down[i] && !(m.drag == Impl::Drag::Key && m.drag_i == int(i))) {
             const int code = m.ks[i].code;
             if (!juce::KeyPress::isKeyCurrentlyDown(map[code])) m.key(int(i), false);
         }

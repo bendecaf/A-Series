@@ -463,6 +463,14 @@ void Processor::push(const PanelEvent& ev)
     events_.push_back(ev);
 }
 
+std::vector<PanelEvent> Processor::take_events()
+{
+    std::vector<PanelEvent> evs;
+    std::lock_guard<std::mutex> l(events_m_);
+    evs.swap(events_);
+    return evs;
+}
+
 void Processor::pull(PanelOut& out, uint32_t have_seq) const
 {
     std::lock_guard<std::mutex> l(out_m_);
@@ -476,9 +484,7 @@ void Processor::apply_inputs(Engine& e)
     std::vector<Command> cmds;
     { std::lock_guard<std::mutex> l(commands_m_); cmds.swap(commands_); }
     for (auto& c : cmds) c(e);
-    std::vector<PanelEvent> evs;
-    { std::lock_guard<std::mutex> l(events_m_); evs.swap(events_); }
-    for (const auto& ev : evs) {
+    for (const auto& ev : take_events()) {
         int row, bit;
         if (ev.kind == PanelEvent::Key) { key_pos(ev.a, row, bit); e.board->set_key(row, bit, ev.b != 0); }
         else if (ev.kind == PanelEvent::Enc && ev.a >= 0 && ev.a < 5) e.enc_q[ev.a] += ev.b;
