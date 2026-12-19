@@ -6,7 +6,7 @@
 # Each is packed with its licences, README.txt and SOURCE.txt (scripts/package_plugins.sh, plugin/dist/) and kept as the run's
 # artifact A-Series-<platform>.  Start it from the Actions tab ("Plug-ins", Run workflow: tick the platforms), or push a tag v*:
 # then all three are built and the zips are attached to that tag's release (made and published if the tag has none yet;
-# a draft instead when a platform failed).  The tag's number (v0.7.1 -> 0.7.1) becomes the plug-in's version and the zips' names.
+# a draft instead when a platform failed).  The tag's number (v0.7.2 -> 0.7.2) becomes the plug-in's version and the zips' names.
 # No firmware is needed or used: the plug-ins are built and checked without it.
 name: Plug-ins
 
@@ -98,9 +98,18 @@ jobs:
             codesign --force --deep --sign - "$b"
             lipo -info "$b/Contents/MacOS/A-Series FX"
           done
+      - name: Check A-Series FX (AU)     # a warning, not a failure: what it prints says why, if the component is not found
+        continue-on-error: true
+        run: |
+          F=build-fx/plugin/ASeries_artefacts/Release
+          plutil -p "$F/AU/A-Series FX.component/Contents/Info.plist" | grep -A12 -i "AudioComponents" || true
           cp -R "$F/AU/A-Series FX.component" ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar 2>/dev/null || true
-          sleep 2
+          for i in $(seq 1 30); do                       # (the registrar takes a while to see a second component)
+            auval -a 2>/dev/null | grep -q "A5k5 A5k6" && break
+            sleep 2
+          done
+          echo "---- auval -a"; auval -a 2>&1 | grep -i "A5k\|A-Series" || echo "(no A-Series component listed)"
           auval -v aumf A5k5 A5k6
       - name: Package
         run: bash scripts/package_plugins.sh macOS build out build-fx
