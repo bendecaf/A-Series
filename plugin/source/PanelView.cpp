@@ -212,7 +212,7 @@ struct PanelView::Impl {
         const auto lr = lcd_px();
         const int W = lr.getWidth(), H = lr.getHeight();
         if (W <= 0 || H <= 0 || int(ax.idx.size()) != W || int(ay.idx.size()) != H) return;
-        if (!lcd_img.isValid() || lcd_img.getWidth() != W || lcd_img.getHeight() != H) lcd_img = juce::Image(juce::Image::RGB, W, H, false);
+        if (!lcd_img.isValid() || lcd_img.getWidth() != W || lcd_img.getHeight() != H) lcd_img = juce::Image(juce::Image::ARGB, W, H, false, juce::SoftwareImageType());   // (32-bit software: a 24-bit native image came out sheared on macOS 27)
         juce::Image::BitmapData bd(lcd_img, juce::Image::BitmapData::writeOnly);
         const bool on = st == Processor::Status::Running || st == Processor::Status::Booting;
         for (int y = 0; y < H; y++) {
@@ -233,6 +233,7 @@ struct PanelView::Impl {
                 d[0] = ch(lc.fg.getBlue(), lc.bg.getBlue(), lc.gap.getBlue());
                 d[1] = ch(lc.fg.getGreen(), lc.bg.getGreen(), lc.gap.getGreen());
                 d[2] = ch(lc.fg.getRed(), lc.bg.getRed(), lc.gap.getRed());
+                d[3] = 255;
             }
         }
     }
