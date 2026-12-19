@@ -162,9 +162,10 @@ struct Board::Impl {
         const uint64_t due = now / opt.cpu_hz * Board::kSampleRate + now % opt.cpu_hz * Board::kSampleRate / opt.cpu_hz;
         while (swp_frames < due) {
             s32 l = 0, r = 0;
+            ad_in_frame();
             slave_sample();
-            spf_frame();
             swp.run_sample(l, r);         // DAC scale +-0x20000; RS7007's output level: DAC >> 2
+            spf_frame();
             swp_frames++;
             if (melo_log) {               // A4K_MELO_LOG: the master chip's 16 serial outputs, peaks every 0.5 s
                 static s64 pk[20];
@@ -241,7 +242,7 @@ struct Board::Impl {
         for (int ch = 0; ch < 4; ch++) {
             const uint32_t base = 0xFFFF86C0 + 16 * ch;
             const uint32_t chcr = cpu->internal_r32(base + 12);
-            if (!(chcr & 1) || ((chcr >> 8) & 15) != 0) continue;
+            if (!(chcr & 1) || (chcr & 2) || ((chcr >> 8) & 15) != 0) continue;
             if ((to_mem ? cpu->internal_r32(base) : cpu->internal_r32(base + 4)) == port) return ch;
         }
         return -1;
@@ -342,46 +343,116 @@ struct Board::Impl {
     struct Slave;
     std::unique_ptr<Slave> slave;         // A5000 with 0475slv1 loaded: the second SH7043 (IC75) and its SWP30B (IC506)
     void slave_sample();
-    // 0x880000: the SPF gate array (IC11, D65636GF "SPF": two serial audio inputs, the A/D converter PCM1800 and the digital input, into a
-    // FIFO read by DMA).  The REC page reads the input through it (level meter, record monitor); without it 0x170C46 waited forever for
-    // the frame bit.  Registers (word): 0 data (FIFO), 2 and 4 control (0x880004 bit 3: DMA requests on), 6 status: bit 8 the frame clock,
-    // bit 1 FIFO empty.  Every frame puts one stereo pair (two words, signed 16 bit, left first, big-endian as the CPU's bus) through the
-    // DMAC channel that reads 0x880000: the A/D converter's input (Board::audio_input, queued by the host), silence when none is queued.
+    // 0x880000: the SPF gate array (IC11, D65636GF "SPF").  On the board:
+    //   * PCM1800 A/D converter -> Master SWP30B MELI 0/1 (24-bit signed, 16-bit << 8): feeds PLAY-ADInput (StereoOut, AsgnOut,
+    //     Ef1-Ef3, and via MELO 2..7 -> Slave MELI 2..7 -> Ef4-Ef6 on A5000) as well as the REC input bus (m26/m27 -> MELO 0/1,
+    //     optionally through Ef1-Ef3 for REC-EFFECT, or StOut for internal resampling).
+    //   * Master SWP30B MELO 0/1 -> SPF (top 16 bits, >> 8): decimated by 1 << ((reg[1] >> 8) & 7) into the SPF FIFO (0x880000,
+    //     read by both DMAC ch0 and 4-word PIO reads in the DEI0 ISR at 0x172A0A, status 0x880006 bit 1 = FIFO empty, bit 8 = frame
+    //     clock) and returned to Master SWP30B MELI 8/9 when REC MONITOR is unmuted (reg[2] bit 4 == 0).
     u16 spf_reg[4] = {};
     bool dbg_spf = std::getenv("A4K_SPF") != nullptr;
     uint64_t spf_words = 0;
+    static constexpr unsigned kSpfFifoCap = 128;   // power of 2; 64 stereo frames
+    u16 spf_fifo[kSpfFifoCap] = {};       // 16-bit words (L, R, ...) waiting for DMAC ch0 or CPU reads of 0x880000
+    unsigned spf_head = 0, spf_len = 0;
+    unsigned spf_div_cnt = 0;             // decimation counter for reg[1] bits 8..10 (44.1k / 22k / 11k / 5k)
     std::deque<int16_t> ain;              // the A/D converter's frames waiting (L R ...), oldest first
     bool ain_primed = false;              // a short lead is queued before the first frame goes in (see audio_input)
-    s32 ad_meli[2] = {};                  // the A/D pair as the SWP30B's MELI 0 / 1 see it
     int16_t ain_last[2] = {};             // the last pair: an empty queue lets it die away instead of a click
-    void spf_frame()
+    void ad_in_frame()
     {
-        int16_t s[2];                     // (the converter runs all the time: a frame is used up whether the DMA takes it or not, so the first
-                                          // frames of a recording are what is being played now, not what was queued while it was off)
+        int16_t s[2];                     // (the converter runs all the time: a frame is used up whether anything records it or not)
         if (ain.size() >= 2) { s[0] = ain[0]; s[1] = ain[1]; ain.pop_front(); ain.pop_front(); ain_last[0] = s[0]; ain_last[1] = s[1]; }
         else {
             ain_primed = false;
             for (int c = 0; c < 2; c++) s[c] = ain_last[c] = int16_t(ain_last[c] * 7 / 8);
         }
-        // The same converter output also reaches the SWP30B: the firmware's A/D INPUT part (PLAY-ADInput, "ADInput on") mixes the serial
-        // inputs MELI 0 (left) and 1 (right) (16 bit raised by 8, like the chip's own MELO) to StereoOut and the effects sends.  Measured
-        // with the firmware: mixer inputs 0x50 / 0x51 are the only MELI ones it programs, and with ADInput off they stay silent.  This is what
-        // makes the board an effects processor.  The A5000's slave part adds its own into the same inputs (slave_sample, which runs first).
-        ad_meli[0] = s32(s[0]) * 256; ad_meli[1] = s32(s[1]) * 256;
-        if (!slave) { swp.set_meli(0, ad_meli[0]); swp.set_meli(1, ad_meli[1]); }
-        if (!(spf_reg[2] & 8)) return;    // DMA requests off
-        uint8_t buf[4] = {uint8_t(uint16_t(s[0]) >> 8), uint8_t(s[0]), uint8_t(uint16_t(s[1]) >> 8), uint8_t(s[1])};
-        const int n = fdc_dma(buf, 4, true, 0x00880000);
-        if (n > 0) spf_words += uint64_t(n / 2);
+        swp.set_meli(0, int32_t(s[0]) << 8);
+        swp.set_meli(1, int32_t(s[1]) << 8);
+    }
+    void spf_frame()
+    {
+        auto clamp16 = [](int32_t v) -> int16_t { return int16_t(std::clamp<int32_t>(v, -32768, 32767)); };
+        const int16_t s[2] = {clamp16(swp.melo_out(0) >> 8), clamp16(swp.melo_out(1) >> 8)};
+        const bool mon_on = (spf_reg[2] & 0x0010) == 0;   // reg[2] bit 4: 0 = REC MONITOR pass-through to MELI 8/9, 1 = muted
+        swp.set_meli(8, mon_on ? (int32_t(s[0]) << 8) : 0);
+        swp.set_meli(9, mon_on ? (int32_t(s[1]) << 8) : 0);
+        if (!(spf_reg[2] & 8)) return;    // DMA / FIFO capture off
+        const unsigned div = 1u << ((spf_reg[1] >> 8) & 7);
+        if ((spf_div_cnt++ % div) == 0) {
+            while (spf_len > kSpfFifoCap - 2) { spf_head = (spf_head + 2) & (kSpfFifoCap - 1); spf_len -= 2; }   // keep L/R pair alignment
+            spf_fifo[(spf_head + spf_len) & (kSpfFifoCap - 1)] = u16(s[0]);
+            spf_fifo[(spf_head + spf_len + 1) & (kSpfFifoCap - 1)] = u16(s[1]);
+            spf_len += 2;
+        }
+        if (spf_len) {
+            uint8_t buf[kSpfFifoCap * 2];
+            for (unsigned i = 0; i < spf_len; i++) {
+                const u16 w = spf_fifo[(spf_head + i) & (kSpfFifoCap - 1)];
+                buf[2 * i] = uint8_t(w >> 8);
+                buf[2 * i + 1] = uint8_t(w);
+            }
+            const int moved = fdc_dma(buf, int(spf_len * 2), true, 0x00880000);
+            if (moved > 0) {
+                const unsigned popped = unsigned(moved / 2);
+                spf_head = (spf_head + popped) & (kSpfFifoCap - 1);
+                spf_len -= popped;
+                spf_words += popped;
+            }
+        }
+    }
+    // Cycle at which active SPF DMA (DMAC ch0) reaches TCR == 0, or 0 if inactive; keeps idle_skip from overshooting DEI0.
+    uint64_t spf_dma_due(uint64_t now)
+    {
+        if (!(spf_reg[2] & 8)) return 0;
+        const int ch = fdc_dma_channel(true, 0x00880000);
+        if (ch < 0) return 0;
+        uint32_t tcr = cpu->internal_r32(0xFFFF86C8 + 16 * ch) & 0xFFFFFF;
+        if (tcr == 0) tcr = 0x1000000;
+        uint64_t frames_left = 1;
+        if (spf_len < tcr) {
+            const uint64_t pairs = (tcr - spf_len + 1) / 2;
+            const uint64_t div = 1ull << ((spf_reg[1] >> 8) & 7);
+            const uint64_t rem = spf_div_cnt % div;
+            const uint64_t first = rem == 0 ? 1 : (div - rem + 1);
+            frames_left = first + (pairs - 1) * div;
+        }
+        const uint64_t target_f = swp_frames + frames_left;
+        const uint64_t q = target_f / Board::kSampleRate, r = target_f % Board::kSampleRate;
+        const uint64_t cyc = q * opt.cpu_hz + (r * opt.cpu_hz + Board::kSampleRate - 1) / Board::kSampleRate;
+        return std::max(cyc, now + 1);
+    }
+    void spf_write(int r, u16 v)
+    {
+        if (r == 2 && ((spf_reg[2] ^ v) & 0x0018)) {
+            swp_catch_up();
+            if ((spf_reg[2] ^ v) & 8) { spf_head = spf_len = 0; spf_div_cnt = 0; }
+        }
+        if (r == 1 && ((spf_reg[1] ^ v) & 0x0700)) {
+            swp_catch_up();
+            spf_div_cnt = 0;
+        }
+        spf_reg[r] = v;
     }
     u16 spf_read(offs_t a)
     {
         const int r = int(a >> 1) & 3;
-        if (r == 0) return 0;
+        if (r == 0) {
+            swp_catch_up();
+            if (!spf_len) return 0;
+            const u16 v = spf_fifo[spf_head];
+            spf_head = (spf_head + 1) & (kSpfFifoCap - 1);
+            spf_len--;
+            spf_words++;
+            return v;
+        }
         if (r == 3) {
+            swp_catch_up();
             const uint64_t now = cpu->total_cycles();
-            const bool frame = ((now * 2 * Board::kSampleRate / opt.cpu_hz) & 1) != 0;
-            return u16(frame ? 0x0100 : 0);
+            const uint64_t half_frames = (now / opt.cpu_hz) * (2 * Board::kSampleRate) + (now % opt.cpu_hz) * (2 * Board::kSampleRate) / opt.cpu_hz;
+            const bool frame = (half_frames & 1) != 0;
+            return u16((frame ? 0x0100 : 0) | (spf_len == 0 ? 0x0002 : 0));
         }
         return spf_reg[r];
     }
@@ -661,8 +732,8 @@ struct Board::Impl {
             d.start = 0x880000; d.end = 0x88000F;
             d.r16 = [this](offs_t a) { return spf_read(a); };
             d.r8  = [this](offs_t a) { const u16 v = spf_read(a); return u8((a & 1) ? v : v >> 8); };
-            d.w16 = [this](offs_t a, u16 v) { spf_reg[(a >> 1) & 3] = v; if (dbg_spf) fprintf(stderr, "spf w%X %04x pc=%x\n", unsigned(a & 0xF), v, cpu->pc()); };
-            d.w8  = [this](offs_t a, u8 v) { u16 &r = spf_reg[(a >> 1) & 3]; r = (a & 1) ? u16((r & 0xFF00) | v) : u16((r & 0xFF) | v << 8); };
+            d.w16 = [this](offs_t a, u16 v) { spf_write(int((a >> 1) & 3), v); if (dbg_spf) fprintf(stderr, "spf w%X %04x pc=%x\n", unsigned(a & 0xF), v, cpu->pc()); };
+            d.w8  = [this](offs_t a, u8 v) { const int r = int((a >> 1) & 3); const u16 cur = spf_reg[r]; spf_write(r, (a & 1) ? u16((cur & 0xFF00) | v) : u16((cur & 0xFF) | v << 8)); };
             bus.add_device(d);
         }
         {   // 0x900000: SCSI controller window (MB87034 [?]); a byte register file for now
@@ -779,6 +850,8 @@ struct Board::Impl {
         swp_frames = cpu->total_cycles() / opt.cpu_hz * Board::kSampleRate + cpu->total_cycles() % opt.cpu_hz * Board::kSampleRate / opt.cpu_hz;
         audio.clear(); audio_head = 0;
         dc_x[0] = dc_x[1] = dc_y[0] = dc_y[1] = 0;
+        std::fill(std::begin(spf_reg), std::end(spf_reg), u16(0));
+        spf_head = spf_len = 0; spf_div_cnt = 0;
         led_latch[0xF] = 0;               // (IC51 cleared by RES)
         mute_dac = mute_shunt = 0;        // RES: the outputs cut, the DACs muted
         for (auto &d : cfg.m_devices) d->device_reset();
@@ -863,6 +936,7 @@ struct Board::Impl {
                 if (serial_pos[port] < serial_in[port].size() && serial_next[port] > now && serial_next[port] - now < chunk) chunk = serial_next[port] - now;
             if (ev && ev - now < chunk) chunk = ev - now;
             if (tmr != ~uint64_t(0) && tmr - now < chunk) chunk = tmr - now;
+            if (const uint64_t sd = spf_dma_due(now); sd && sd - now < chunk) chunk = sd - now;
             const uint64_t irq_before = irq_raised;
             int done;
             if (opt.idle_skip && in_idle()) {
@@ -1124,9 +1198,11 @@ void Board::Impl::set_slave_int(bool on)
 void Board::Impl::slave_sample()
 {
     if (!slave) return;
+    static const bool off = std::getenv("A4K_NO_MELI") != nullptr;   // debug: leave the slave's voices out
+    // Master MELO 2..7 carry Ef4-Ef6 sends (voices and PLAY-ADInput) to the slave's MELI 2..7.
+    for (int i = 2; i < 8; i++) slave->swp.set_meli(i, off ? 0 : swp.melo(i));
     s32 l = 0, r = 0;
     slave->swp.run_sample(l, r);   // the slave's own DAC pair (the A5000's extra outputs [?]) is not used yet
-    static const bool off = std::getenv("A4K_NO_MELI") != nullptr;   // debug: leave the slave's voices out
     static const bool lvl = std::getenv("A4K_SLAVE_LEVEL") != nullptr;
     if (lvl) {
         static s64 pk[20]; static uint64_t cnt;
@@ -1140,8 +1216,10 @@ void Board::Impl::slave_sample()
             std::fill(pk, pk + 20, 0);
         }
     }
-    for (int i = 0; i < 16; i++) swp.set_meli(i, off ? 0 : slave->swp.melo(i));
-    for (int i = 0; i < 2; i++) swp.set_meli(i, (off ? 0 : slave->swp.melo(i)) + ad_meli[i]);   // + the A/D converter (spf_frame): MELI 0 / 1
+    // Slave MELO 2..7 (Ef1-Ef3 sends) and 10..15 (StereoOut, AsgnOut L&R, AsgnOut 1&2) -> Master MELI.
+    // Master MELI 0/1 (PCM1800 A/D) and 8/9 (SPF REC MONITOR) are driven by ad_in_frame() and spf_frame().
+    for (int i = 2; i < 8; i++) swp.set_meli(i, off ? 0 : slave->swp.melo(i));
+    for (int i = 10; i < 16; i++) swp.set_meli(i, off ? 0 : slave->swp.melo(i));
     for (int i = 0; i < 16; i++) aieb1_in.slave_melo[i] = slave->swp.melo_out(i);   // (the AIEB1's, as they leave: src/aieb1.hpp)
     for (int i = 0; i < 4; i++) aieb1_in.slave_dac[i] = slave->swp.dac(i);
 }

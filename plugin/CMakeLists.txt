@@ -187,4 +187,34 @@ if(ASERIES_PLUGIN_TESTS)
                                ${ASERIES_CLAP_EXT_DIR}/clap-libs/clap/include)
     target_link_libraries(aseries_clap_host PRIVATE X11 ${CMAKE_DL_LIBS})
   endif()
+
+  if(ASERIES_JUCE_DIR)
+    set(ASERIES_JUCE_MODS "${ASERIES_JUCE_DIR}/modules")
+  else()
+    set(ASERIES_JUCE_MODS "${juce_SOURCE_DIR}/modules")
+  endif()
+  add_executable(aseries_plugin_audio_in_test tests/plugin_audio_in_test.cpp)
+  target_compile_features(aseries_plugin_audio_in_test PRIVATE cxx_std_20)
+  target_include_directories(aseries_plugin_audio_in_test PRIVATE source ../src
+    ${ASERIES_JUCE_MODS}
+    ${ASERIES_JUCE_MODS}/juce_audio_processors/format_types/VST3_SDK)
+  target_link_libraries(aseries_plugin_audio_in_test PRIVATE ASeries)
+  if(MINGW)
+    target_compile_options(aseries_plugin_audio_in_test PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
+    target_link_options(aseries_plugin_audio_in_test PRIVATE -static -static-libgcc -static-libstdc++)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+      target_link_options(aseries_plugin_audio_in_test PRIVATE
+        -Wl,-u,__wrap____w64_mingwthr_add_key_dtor
+        -Wl,-u,__wrap____w64_mingwthr_remove_key_dtor
+        -Wl,--wrap=___w64_mingwthr_add_key_dtor
+        -Wl,--wrap=___w64_mingwthr_remove_key_dtor)
+    endif()
+  endif()
+  if(ASERIES_CLAP)
+    add_dependencies(aseries_plugin_audio_in_test ASeries_VST3 ASeries_CLAP)
+    add_test(NAME plugin_audio_in COMMAND aseries_plugin_audio_in_test $<TARGET_FILE:ASeries_VST3> $<TARGET_FILE:ASeries_CLAP>)
+  else()
+    add_dependencies(aseries_plugin_audio_in_test ASeries_VST3)
+    add_test(NAME plugin_audio_in COMMAND aseries_plugin_audio_in_test $<TARGET_FILE:ASeries_VST3>)
+  endif()
 endif()

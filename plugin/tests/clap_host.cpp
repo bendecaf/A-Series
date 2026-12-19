@@ -117,7 +117,8 @@ int main(int argc, char** argv) {
     std::string feats;
     for (const char* const* f = d->features; f && *f; ++f) feats += std::string(feats.empty() ? "" : ", ") + *f;
     std::printf("plug-in: %s \"%s\" %s by %s (%s)\n", d->id, d->name, d->version, d->vendor, feats.c_str());
-    check(std::strstr(feats.c_str(), "instrument") != nullptr, "an instrument");
+    const bool is_fx = std::strstr(feats.c_str(), "audio-effect") != nullptr;
+    check(std::strstr(feats.c_str(), is_fx ? "audio-effect" : "instrument") != nullptr, is_fx ? "an audio effect" : "an instrument");
 
     auto make = [&]() {
         const clap_plugin_t* p = factory->create_plugin(factory, &kHost, d->id);
@@ -136,7 +137,8 @@ int main(int argc, char** argv) {
         check(ni.supported_dialects & CLAP_NOTE_DIALECT_MIDI, "the note input takes MIDI");
     }
     const uint32_t nports = ap ? ap->count(p, false) : 0;    // the main pair and Multiple Audio Out's five
-    check(ap && nports == 6 && ap->count(p, true) == 0, "six audio outputs (main + AS1-AS2, AS3-AS4, AS5-AS6, Digital Out, AsgnOut L&R), no input");
+    const uint32_t ninports = ap ? ap->count(p, true) : 0;   // optional stereo Audio In (aux / sidechain)
+    check(ap && nports == 6 && ninports == 1, "six audio outputs (main + AS1-AS2, AS3-AS4, AS5-AS6, Digital Out, AsgnOut L&R) and one audio input");
     if (ap) {
         bool stereo = true, main_first = false;
         for (uint32_t i = 0; i < nports; ++i) {
@@ -146,6 +148,11 @@ int main(int argc, char** argv) {
             if (i == 0) main_first = (ai.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0;
         }
         check(stereo && main_first, "every output is stereo, the first is the main one");
+        clap_audio_port_info_t ini{};
+        check(ninports == 1 && ap->get(p, 0, true, &ini) && ini.channel_count == 2 &&
+                  (((ini.flags & CLAP_AUDIO_PORT_IS_MAIN) != 0) == is_fx),
+              is_fx ? "the audio input is stereo and main (CLAP_AUDIO_PORT_IS_MAIN)"
+                    : "the audio input is stereo and aux (not CLAP_AUDIO_PORT_IS_MAIN)");
     }
 
     // the editor (X11, embedded in a window of ours, as a host does): create, set the parent, show, hide, destroy
@@ -178,8 +185,13 @@ int main(int argc, char** argv) {
     check(p->activate(p, rate, 1, 4096), "activate at 44.1 kHz");
     check(p->start_processing(p), "start processing");
 
-    // a buffer for every output port (a CLAP host gives one per port); the main pair is what is checked
+    // a buffer for every input and output port (a CLAP host gives one per port); the main pair is what is checked
     const uint32_t nout = std::max<uint32_t>(1, nports);
+    std::vector<std::vector<float>> in_bufs(2 * std::max<uint32_t>(1, ninports), std::vector<float>(block, 0.0f));
+    std::vector<float*> in_ptrs(in_bufs.size());
+    for (size_t i = 0; i < in_ptrs.size(); ++i) in_ptrs[i] = in_bufs[i].data();
+    std::vector<clap_audio_buffer_t> ins(ninports);
+    for (uint32_t i = 0; i < ninports; ++i) { ins[i] = {}; ins[i].data32 = in_ptrs.data() + 2 * i; ins[i].channel_count = 2; }
     std::vector<std::vector<float>> bufs(2 * nout, std::vector<float>(block));
     std::vector<float*> ptrs(2 * nout);
     for (size_t i = 0; i < ptrs.size(); ++i) ptrs[i] = bufs[i].data();
@@ -204,6 +216,8 @@ int main(int argc, char** argv) {
         clap_process_t proc{};
         proc.steady_time = int64_t(pos);
         proc.frames_count = block;
+        proc.audio_inputs = ninports ? ins.data() : nullptr;
+        proc.audio_inputs_count = ninports;
         proc.audio_outputs = outs.data();
         proc.audio_outputs_count = nout;
         proc.in_events = &ie.list;
@@ -253,6 +267,8 @@ int main(int argc, char** argv) {
             if (b % 50 == 25) ie.midi(0, 0x80, 60, 0);
             clap_process_t proc{};
             proc.frames_count = block;
+            proc.audio_inputs = ninports ? ins.data() : nullptr;
+            proc.audio_inputs_count = ninports;
             proc.audio_outputs = outs.data();
             proc.audio_outputs_count = nout;
             proc.in_events = &ie.list;
