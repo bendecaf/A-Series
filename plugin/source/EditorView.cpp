@@ -1,9 +1,11 @@
 #include "EditorView.h"
+#include "WavePeaks.h"
 
 #include <algorithm>
 #include <cmath>
 #include <optional>
 #include <set>
+#include <tuple>
 
 #include "EditorModel.h"
 #include "PluginProcessor.h"
@@ -307,6 +309,281 @@ private:
     juce::String label_;
     juce::TextEditor name_;
     juce::TextButton run_;
+};
+
+// a full-width line with a note and one button
+class ActionRow : public juce::Component {
+public:
+    std::function<void()> on_run;
+    ActionRow(const juce::String& label, const juce::String& button) : label_(label)
+    {
+        run_.setButtonText(button);
+        run_.onClick = [this] { if (on_run) on_run(); };
+        addAndMakeVisible(run_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        run_.setBounds(r.removeFromRight(220));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    juce::TextButton run_;
+};
+
+// a full-width line with a note and two buttons side by side (Undo / Redo, Copy / Paste)
+class PairRow : public juce::Component {
+public:
+    std::function<void()> on_first, on_second;
+    PairRow(const juce::String& label, const juce::String& first, bool first_on, const juce::String& second, bool second_on) : label_(label)
+    {
+        a_.setButtonText(first);
+        b_.setButtonText(second);
+        a_.setEnabled(first_on);
+        b_.setEnabled(second_on);
+        a_.onClick = [this] { if (on_first) on_first(); };
+        b_.onClick = [this] { if (on_second) on_second(); };
+        addAndMakeVisible(a_);
+        addAndMakeVisible(b_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        b_.setBounds(r.removeFromRight(220));
+        r.removeFromRight(12);
+        a_.setBounds(r.removeFromRight(220));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    juce::TextButton a_, b_;
+};
+
+// the wave of a zone's sample with its four points (start, loop start, loop end, end) as markers to drag; the wheel zooms, a drag on the wave
+// moves along it, a double click shows it whole.  The words come from the model's cache, looked at under its lock when drawing.
+class WaveView : public juce::Component {
+public:
+    enum Point { Start = 0, LoopStart = 1, LoopEnd = 2, End = 3 };
+    std::function<void(int, int64_t)> on_set;              // (which point, the new position in words), when the drag ends
+    using Range = std::pair<int64_t, int64_t>;             // the words shown: (0, 0) the whole wave
+
+    WaveView(EditorModel& model, const std::string& sample, int64_t pts[4], bool looped, int rate, Range& range, bool& snap)
+        : model_(model), sample_(sample), looped_(looped), rate_(rate), range_(range), snap_(snap)
+    {
+        for (int i = 0; i < 4; i++) pts_[i] = pts[i];
+        getProperties().set("full", true);
+        getProperties().set("h", 250);
+        auto mk = [this](juce::TextButton& b, const char* t, std::function<void()> f) { b.setButtonText(t); b.onClick = std::move(f); addAndMakeVisible(b); };
+        mk(whole_, "Whole", [this] { range_ = {0, 0}; cols_key_ = {}; repaint(); });
+        mk(loop_, "Loop", [this] { if (pts_[LoopEnd] > pts_[LoopStart]) { const int64_t pad = (pts_[LoopEnd] - pts_[LoopStart]) / 8 + 1; range_ = {std::max<int64_t>(0, pts_[LoopStart] - pad), pts_[LoopEnd] + pad}; cols_key_ = {}; repaint(); } });
+        mk(in_, "Zoom in", [this] { zoom(0.5, 0.5); });
+        mk(out_, "Zoom out", [this] { zoom(2.0, 0.5); });
+        snap_box_.setButtonText("Snap to zero crossing");
+        snap_box_.setToggleState(snap_, juce::dontSendNotification);
+        snap_box_.onClick = [this] { snap_ = snap_box_.getToggleState(); };
+        addAndMakeVisible(snap_box_);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().removeFromBottom(26);
+        for (auto* b : {&whole_, &loop_, &in_, &out_}) { b->setBounds(r.removeFromLeft(92).reduced(2, 0)); }
+        snap_box_.setBounds(r.removeFromLeft(210));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        const auto area = wave_area();
+        g.setColour(juce::Colours::white);
+        g.fillRect(area);
+        g.setColour(INK);
+        g.drawRect(area, 1);
+        std::lock_guard<std::recursive_mutex> l(model_.m);
+        const auto* L = model_.wave_words(sample_);
+        const auto* R = model_.wave_words(sample_, true);
+        if (!L) {
+            g.setFont(body(14));
+            g.setColour(MUTE);
+            const int st = model_.wave_state(sample_);
+            g.drawText(st == 3 ? "The wave could not be read (see the status line)." : "Reading the wave from the sampler…", area, juce::Justification::centred);
+            return;
+        }
+        total_ = int64_t(L->size());
+        const auto [v0, v1] = view();
+        // the info line
+        g.setFont(body(13));
+        g.setColour(INK);
+        juce::String info = juce::String(total_) + " words";
+        if (rate_ > 0) info << " at " << rate_ << " Hz = " << juce::String(double(total_) / rate_, 2) << " s";
+        if (pts_[LoopEnd] > pts_[LoopStart]) info << "   loop " << (pts_[LoopEnd] - pts_[LoopStart]) << " words" << (rate_ > 0 ? " (" + juce::String(double(pts_[LoopEnd] - pts_[LoopStart]) / rate_, 3) + " s)" : juce::String());
+        info << (R ? "   stereo" : "   mono") << "   showing " << v0 << " - " << v1;
+        g.drawText(info, 0, 0, getWidth(), 20, juce::Justification::centredLeft, true);
+        // the outside of start..end is greyed, the loop (when the sample loops) tinted
+        auto xof = [&](int64_t pos) { return area.getX() + float(double(pos - v0) / double(std::max<int64_t>(1, v1 - v0)) * area.getWidth()); };
+        // the picture
+        const int lanes = R ? 2 : 1;
+        const int w = std::max(1, area.getWidth() - 2);
+        const auto key = std::make_tuple<const void*, size_t, int64_t, int64_t, int>(L, L->size(), int64_t(v0), int64_t(v1), int(w));
+        if (cols_key_ != key) {   // columns again only when the wave, the part shown or the width changed
+            cols_l_ = wavepeaks::columns(*L, size_t(v0), size_t(v1), w);
+            cols_r_ = R ? wavepeaks::columns(*R, size_t(v0), size_t(v1), w) : std::vector<wavepeaks::Col>{};
+            cols_key_ = key;
+        }
+        for (int lane = 0; lane < lanes; lane++) {
+            const auto& x = lane ? *R : *L;
+            const auto& cache = lane ? cols_r_ : cols_l_;
+            const float top = float(area.getY()) + float(lane) * area.getHeight() / float(lanes), h = float(area.getHeight()) / float(lanes);
+            const float mid = top + h * 0.5f;
+            g.setColour(RULE);
+            g.drawHorizontalLine(int(mid), float(area.getX()), float(area.getRight()));
+            g.setColour(INK);
+            if (v1 - v0 < int64_t(w) / 2) {   // fewer words than columns: a line through the words
+                juce::Path p;
+                for (int64_t i = v0; i < v1 && i < int64_t(x.size()); i++) {
+                    const float px = xof(i), py = mid - float(x[size_t(i)]) / 32768.0f * h * 0.5f;
+                    if (i == v0) p.startNewSubPath(px, py); else p.lineTo(px, py);
+                }
+                g.strokePath(p, juce::PathStrokeType(1.2f));
+            } else {
+                for (int c = 0; c < int(cache.size()); c++) {
+                    const float y0 = mid - float(cache[size_t(c)].hi) / 32768.0f * h * 0.5f, y1 = mid - float(cache[size_t(c)].lo) / 32768.0f * h * 0.5f;
+                    g.drawVerticalLine(area.getX() + 1 + c, y0, std::max(y1, y0 + 1.0f));
+                }
+            }
+        }
+        g.setColour(juce::Colours::black.withAlpha(0.12f));
+        if (pts_[Start] > v0) g.fillRect(juce::Rectangle<float>(float(area.getX()), float(area.getY()), std::min(xof(pts_[Start]), float(area.getRight())) - float(area.getX()), float(area.getHeight())));
+        if (pts_[End] < v1) g.fillRect(juce::Rectangle<float>(std::max(xof(pts_[End]), float(area.getX())), float(area.getY()), float(area.getRight()) - std::max(xof(pts_[End]), float(area.getX())), float(area.getHeight())));
+        if (looped_ && pts_[LoopEnd] > pts_[LoopStart]) {
+            const float a = std::max(xof(pts_[LoopStart]), float(area.getX())), b = std::min(xof(pts_[LoopEnd]), float(area.getRight()));
+            if (b > a) { g.setColour(RED.withAlpha(0.10f)); g.fillRect(juce::Rectangle<float>(a, float(area.getY()), b - a, float(area.getHeight()))); }
+        }
+        static const char* const names[] = {"S", "LS", "LE", "E"};
+        for (int i = 0; i < 4; i++) {
+            if (pts_[i] < v0 || pts_[i] > v1) continue;
+            const bool loop = i == LoopStart || i == LoopEnd;
+            g.setColour((loop ? RED : BLUE).withAlpha(loop && !looped_ ? 0.4f : 1.0f));
+            const float px = xof(pts_[i]);
+            g.drawLine(px, float(area.getY()), px, float(area.getBottom()), i == drag_ ? 3.0f : 2.0f);
+            g.setFont(body(12, true));
+            const juce::Rectangle<float> tag(i == End || i == LoopEnd ? px - 24 : px, float(area.getY()), 24, 14);
+            g.fillRect(tag);
+            g.setColour(juce::Colours::white);
+            g.drawText(names[i], tag.toNearestInt(), juce::Justification::centred);
+        }
+    }
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        drag_ = -1;
+        pan_ = false;
+        if (!wave_area().contains(e.getPosition())) return;
+        const auto [v0, v1] = view();
+        int best = -1;
+        float bd = 8;
+        for (int i = 0; i < 4; i++) {
+            const float px = float(wave_area().getX()) + float(double(pts_[i] - v0) / double(std::max<int64_t>(1, v1 - v0)) * wave_area().getWidth());
+            const float d = std::abs(px - float(e.x));
+            if (d <= bd) { bd = d; best = i; }
+        }
+        if (best >= 0) { drag_ = best; repaint(); }
+        else { pan_ = true; pan_from_ = e.x; pan_v0_ = v0; }
+    }
+    void mouseDrag(const juce::MouseEvent& e) override
+    {
+        const auto [v0, v1] = view();
+        if (drag_ >= 0) {
+            int64_t pos = int64_t(double(v0) + double(e.x - wave_area().getX()) / std::max(1, wave_area().getWidth()) * double(v1 - v0));
+            if (snap_) {
+                std::lock_guard<std::recursive_mutex> l(model_.m);
+                if (const auto* L = model_.wave_words(sample_)) pos = int64_t(wavepeaks::snap_zero(*L, size_t(std::clamp<int64_t>(pos, 0, total_)), size_t(std::max<int64_t>(2, (v1 - v0) / std::max(1, wave_area().getWidth()) * 6))));
+            }
+            pts_[drag_] = clamp_point(drag_, pos);
+            repaint();
+        } else if (pan_) {
+            const int64_t span = v1 - v0, d = int64_t(double(e.x - pan_from_) / std::max(1, wave_area().getWidth()) * double(span));
+            const int64_t n0 = std::clamp<int64_t>(pan_v0_ - d, 0, std::max<int64_t>(0, total_ - span));
+            range_ = {n0, n0 + span};
+            repaint();
+        }
+    }
+    void mouseUp(const juce::MouseEvent&) override
+    {
+        if (drag_ >= 0) { const int which = drag_; drag_ = -1; if (on_set) on_set(which, pts_[which]); }
+        pan_ = false;
+    }
+    void mouseDoubleClick(const juce::MouseEvent&) override { range_ = {0, 0}; repaint(); }
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
+    {
+        if (!wave_area().contains(e.getPosition())) return;
+        const double at = double(e.x - wave_area().getX()) / std::max(1, wave_area().getWidth());
+        zoom(w.deltaY > 0 ? 0.7 : 1.0 / 0.7, std::clamp(at, 0.0, 1.0));
+    }
+
+private:
+    juce::Rectangle<int> wave_area() const { return getLocalBounds().withTrimmedTop(22).withTrimmedBottom(28); }
+    Range view() const
+    {
+        if (total_ <= 0) return {0, 1};
+        if (range_.second <= range_.first) return {0, total_};
+        return {std::clamp<int64_t>(range_.first, 0, total_ - 1), std::clamp<int64_t>(range_.second, 1, total_)};
+    }
+    void zoom(double factor, double at)
+    {
+        const auto [v0, v1] = view();
+        const int64_t span = v1 - v0;
+        const int64_t ns = std::clamp<int64_t>(int64_t(double(span) * factor), 16, std::max<int64_t>(16, total_));
+        const int64_t centre = v0 + int64_t(double(span) * at);
+        int64_t n0 = centre - int64_t(double(ns) * at);
+        n0 = std::clamp<int64_t>(n0, 0, std::max<int64_t>(0, total_ - ns));
+        range_ = ns >= total_ ? Range{0, 0} : Range{n0, n0 + ns};
+        repaint();
+    }
+    int64_t clamp_point(int i, int64_t pos) const
+    {
+        const int64_t hi = std::max<int64_t>(total_, 0);
+        switch (i) {
+        case Start: return std::clamp<int64_t>(pos, 0, pts_[End]);
+        case End: return std::clamp<int64_t>(pos, pts_[Start], hi);
+        case LoopStart: return std::clamp<int64_t>(pos, pts_[Start], pts_[LoopEnd]);
+        default: return std::clamp<int64_t>(pos, pts_[LoopStart], pts_[End]);
+        }
+    }
+
+    EditorModel& model_;
+    std::string sample_;
+    int64_t pts_[4];
+    bool looped_;
+    int rate_;
+    Range& range_;
+    bool& snap_;
+    int64_t total_ = 0;
+    int drag_ = -1;
+    bool pan_ = false;
+    int pan_from_ = 0;
+    int64_t pan_v0_ = 0;
+    std::vector<wavepeaks::Col> cols_l_, cols_r_;
+    std::tuple<const void*, size_t, int64_t, int64_t, int> cols_key_{};
+    juce::TextButton whole_, loop_, in_, out_;
+    juce::ToggleButton snap_box_;
 };
 
 // a full-width line in the grid: a note, an "empty" message, an effect's head
@@ -902,9 +1179,67 @@ struct EditorView::Impl {
     {
         std::lock_guard<std::recursive_mutex> l(model.m);
         rows.clear();
+        if (model.can_undo() || model.can_redo()) {
+            const std::string u = model.undo_label(), r = model.redo_label();
+            auto ur = std::make_unique<PairRow>(juce::String(u.empty() ? "Nothing to undo" : "Last edit: " + u) + (r.empty() ? juce::String() : juce::String("   (redo: " + r + ")")),
+                                                "Undo (Ctrl/Cmd+Z)", !u.empty(), "Redo (Ctrl/Cmd+Shift+Z)", !r.empty());
+            ur->on_first = [this] { model.undo(); };
+            ur->on_second = [this] { model.redo(); };
+            add_row(std::move(ur));
+        }
         if (is_ptab(tab)) render_prog_params();
         else render_sample_params();
         layout();
+    }
+    // copy / paste of the page shown (sample tabs): what belongs to the zone alone stays out (key range, original key, the Wave page)
+    void copy_page()
+    {
+        const auto* z = current_zone();
+        if (z && !is_ptab(tab) && model.copy_zone(*z, tab.toStdString())) { set_status("Copied the " + tab + " settings of " + juce::String(z->sample) + ".", false); render_params(); }
+    }
+    std::unique_ptr<juce::FileChooser> chooser;
+    void save_page_dialog()
+    {
+        const auto* zp = current_zone();
+        if (!zp || is_ptab(tab) || !EditorModel::group_copyable(tab.toStdString())) return;
+        const EditorModel::Zone z = *zp;
+        const std::string group = tab.toStdString();
+        chooser = std::make_unique<juce::FileChooser>("Save the " + tab + " page", juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(juce::String(z.sample) + " " + tab + ".txt"), "*.txt");
+        chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting, [this, z, group](const juce::FileChooser& fc) {
+            const auto f = fc.getResult();
+            if (f == juce::File()) return;
+            std::string err;
+            if (model.save_page_file(z, group, f, err)) set_status("The " + juce::String(group) + " page of " + juce::String(z.sample) + " is in " + f.getFileName() + ".", false);
+            else set_status(juce::String(err), false);
+        });
+    }
+    void load_page_dialog()
+    {
+        const auto* zp = current_zone();
+        if (!zp) return;
+        const EditorModel::Zone z = *zp;
+        chooser = std::make_unique<juce::FileChooser>("Load a page of settings", juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), "*.txt");
+        chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [this, z](const juce::FileChooser& fc) {
+            const auto f = fc.getResult();
+            if (f == juce::File()) return;
+            std::string err;
+            const std::string group = model.load_page_file(f, err);
+            if (group.empty()) { set_status(juce::String(err), false); return; }
+            model.paste_zone(z, group);
+        });
+    }
+    void export_dialog(const std::string& sample)
+    {
+        chooser = std::make_unique<juce::FileChooser>("Save the sample as a WAV file", juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(juce::String(sample) + ".wav"), "*.wav");
+        chooser->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting, [this, sample](const juce::FileChooser& fc) {
+            const auto f = fc.getResult();
+            if (f != juce::File()) model.export_sample(sample, f.withFileExtension("wav"));
+        });
+    }
+    void paste_page()
+    {
+        const auto* z = current_zone();
+        if (z && !is_ptab(tab) && model.can_paste(tab.toStdString())) model.paste_zone(*z, tab.toStdString());
     }
     void render_sample_params()
     {
@@ -931,6 +1266,51 @@ struct EditorView::Impl {
                                                 juce::String(z.sample), 16, "Rename sample");
             nm->on_run = [this, from = z.sample](const juce::String& t) { model.rename_sample(from, t.toStdString()); };
             add_row(std::move(nm));
+            if (!z.bank.empty()) {
+                auto tk = std::make_unique<ActionRow>("This sample is a member of the bank " + juce::String(z.bank) + ": taken out, it is a sample of its own; the bank keeps the others",
+                                                      "Take out of bank");
+                tk->on_run = [this, bank = z.bank, from = z.sample] { model.remove_from_bank(bank, from); };
+                add_row(std::move(tk));
+                // the picker: a sample that is in no bank goes into this one (at the end of its list)
+                static int pick = 0;
+                pick = 0;
+                const auto free = model.samples_in_no_bank();
+                if (free.empty()) {
+                    add_row(std::make_unique<TextRow>("Every sample in the sampler's memory is in a bank already: take one out of its bank to put it into " + juce::String(z.bank) + ".", true));
+                } else {
+                    juce::StringArray names;
+                    for (const auto& f : free) names.add(juce::String(f));
+                    auto ad = std::make_unique<ToolRow>("Put another sample into the bank " + juce::String(z.bank) + " (these are in no bank; a sample can be in one bank only)",
+                                                        names, pick, juce::StringArray{}, pick, "Add to bank");
+                    ad->on_run = [this, bank = z.bank, free](int i, int) { if (i >= 0 && i < int(free.size())) model.add_to_bank(bank, free[size_t(i)]); };
+                    add_row(std::move(ad));
+                }
+            }
+        }
+        if (tab == "Wave" && z.bank.empty()) {
+            // the wave, read from the sampler the first time the tab is shown
+            const int ws = model.wave_state(z.sample);
+            if (ws == 0) model.load_wave(z.sample);
+            if (ws == 3) {
+                auto rd = std::make_unique<ActionRow>("The wave could not be read; the numbers below still work.", "Read the wave again");
+                rd->on_run = [this, name = z.sample] { model.load_wave(name, true); render_params(); };
+                add_row(std::move(rd));
+            } else {
+                static std::map<std::string, WaveView::Range> ranges;
+                static bool snap = true;
+                auto find = [&](int p2) -> const SampleParam& { for (const auto& q : ed::sample_params()) if (q.p2 == p2 && q.sub < 0) return q; return ed::sample_params().front(); };
+                const auto& blk = sit->second.block;
+                int64_t pts[4] = {EditorModel::read_param(find(13), blk), EditorModel::read_param(find(16), blk), EditorModel::read_param(find(18), blk), EditorModel::read_param(find(15), blk)};
+                auto wv = std::make_unique<WaveView>(model, z.sample, pts, EditorModel::read_param(find(12), blk) != 0, model.sample_rate_of(z.sample), ranges[z.sample], snap);
+                wv->on_set = [this, z, find](int which, int64_t v) {
+                    static const int p2s[4] = {13, 16, 18, 15};
+                    model.set_param(z, find(p2s[which]), int(v));
+                };
+                add_row(std::move(wv));
+            }
+            auto ex = std::make_unique<ActionRow>("Save the sample as a WAV file (its sampling rate, original key and loop go with it)", "Save as WAV");
+            ex->on_run = [this, name = z.sample] { export_dialog(name); };
+            add_row(std::move(ex));
         }
         if (tab == "Wave" && z.bank.empty()) {
             static int trim_mode = 3, tempo = 0, remix_var = 0, remix_slices = 0;
@@ -947,6 +1327,20 @@ struct EditorView::Impl {
                                                  juce::StringArray{"8 slices", "16 slices"}, remix_slices, "Remix to a new sample");
             rmx->on_run = [this, z](int var, int sl) { model.loop_remix(z, var, sl == 1 ? 16 : 8); };
             add_row(std::move(rmx));
+        }
+        if (EditorModel::group_copyable(tab.toStdString())) {
+            const std::string g = tab.toStdString();
+            const bool can = model.can_paste(g);
+            auto cp = std::make_unique<PairRow>(can ? "Settings copied from " + juce::String(model.clip_from()) + " are ready for the " + tab + " page; the key range and original key stay as they are"
+                                                    : "Copy this page's settings to put them on another sample (the key range and original key stay as they are)",
+                                                "Copy this page (Ctrl/Cmd+C)", true, "Paste on this sample (Ctrl/Cmd+V)", can);
+            cp->on_first = [this] { copy_page(); };
+            cp->on_second = [this] { paste_page(); };
+            add_row(std::move(cp));
+            auto fr = std::make_unique<PairRow>("Keep this page in a file, or put a page from a file on this sample", "Save this page to a file", true, "Load a page from a file", true);
+            fr->on_first = [this] { save_page_dialog(); };
+            fr->on_second = [this] { load_page_dialog(); };
+            add_row(std::move(fr));
         }
         for (const auto& p : ed::sample_params()) {
             if (tab != p.group) continue;
@@ -1225,6 +1619,14 @@ void EditorView::resized()
 
 bool EditorView::keyPressed(const juce::KeyPress& k)
 {
+    const auto mods = k.getModifiers();
+    if (mods.isCommandDown() || mods.isCtrlDown()) {
+        const int c = k.getKeyCode();
+        if (c == 'Z' || c == 'z') { if (mods.isShiftDown()) m_->model.redo(); else m_->model.undo(); return true; }
+        if (c == 'Y' || c == 'y') { m_->model.redo(); return true; }
+        if (c == 'C' || c == 'c') { m_->copy_page(); return true; }
+        if (c == 'V' || c == 'v') { m_->paste_page(); return true; }
+    }
     if ((k.getKeyCode() == juce::KeyPress::deleteKey || k.getKeyCode() == juce::KeyPress::backspaceKey) && !m_->model.sel.sample.empty()) {
         m_->remove_selected();
         return true;

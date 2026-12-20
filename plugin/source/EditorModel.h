@@ -9,6 +9,9 @@
 
 #include <juce_core/juce_core.h>
 
+#include "EditHistory.h"
+#include "ZoneTemplate.h"
+
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -122,7 +125,45 @@ public:
     // a sample renamed (up to 16 characters) through the firmware's own Rename dialog, which keeps it where programs and banks use it;
     // a program renamed (up to 8) by its dump sent back with the new name
     void rename_sample(const std::string& from, const std::string& to);
+    // a sample taken out of a bank, or put into one, with the sampler's bank-link message (58 04); an unlinked sample stays in memory
+    void remove_from_bank(const std::string& bank, const std::string& sample);
+    void add_to_bank(const std::string& bank, const std::string& sample);
+    std::vector<std::string> samples_in_no_bank();      // what add_to_bank takes (a sample is in one bank at most)
+
     void rename_program(const std::string& prog_no, const std::string& to);
+
+    // ---- undo / redo and copy / paste of settings ----
+    // every edit made here (a sample parameter, an easy-edit value, a program parameter, an effect parameter) can be taken back with the old value
+    // sent again; a knob dragged is one step.  The list is cleared when the memory changes under it (a read, a link, an import, a rename).
+    void undo();
+    void redo();
+    bool can_undo() { std::lock_guard<std::recursive_mutex> l(m); return hist_.can_undo(); }
+    bool can_redo() { std::lock_guard<std::recursive_mutex> l(m); return hist_.can_redo(); }
+    std::string undo_label() { std::lock_guard<std::recursive_mutex> l(m); return hist_.undo_label(); }
+    std::string redo_label() { std::lock_guard<std::recursive_mutex> l(m); return hist_.redo_label(); }
+    // a page (tab) of a zone's sample settings kept to paste on another zone.  What belongs to this zone alone is left out: the key and velocity
+    // range and the original key (Mapping), and the whole Wave page (start, end and loop are in samples of this wave).
+    static bool group_copyable(const std::string& group);
+    static bool param_copyable(const SampleParam& p);
+    bool copy_zone(const Zone& z, const std::string& group);   // false: nothing to copy
+    void paste_zone(const Zone& z, const std::string& group);
+    bool can_paste(const std::string& group) { std::lock_guard<std::recursive_mutex> l(m); return clip_group_ == group && !clip_.empty(); }
+    std::string clip_from() { std::lock_guard<std::recursive_mutex> l(m); return clip_from_; }
+
+    // ---- pages and samples to files ----
+    // a page of a zone's sample settings as a text file (ZoneTemplate.h); loading one makes it the copied page, to paste on a zone
+    bool save_page_file(const Zone& z, const std::string& group, const juce::File& f, std::string& err);
+    std::string load_page_file(const juce::File& f, std::string& err);   // the page's name, or "" with err
+    // the sample's wave as a 16-bit WAV (stereo as two channels) with its sampling rate, original key and, when it loops, the loop
+    void export_sample(const std::string& sample, const juce::File& f);
+
+    // ---- the waveform view ----
+    // The words of a sample's wave (L, and R of a stereo one), read from the sampler when the Wave tab asks and kept (lock `m` to use them) until the
+    // memory is read again or the cache is over ~16 MB.  wave_state: 0 not asked, 1 being read, 2 here, 3 could not be read.
+    int wave_state(const std::string& sample);
+    void load_wave(const std::string& sample, bool again = false);   // again: also when it was read or failed
+    const std::vector<int16_t>* wave_words(const std::string& sample, bool right = false);   // null when not here (lock m)
+    int sample_rate_of(const std::string& sample);                                         // Hz (0 unknown; lock m)
 
     std::function<void()> on_change;                   // message thread: render again
     std::function<void(const juce::String&, bool)> on_status;   // message thread: text, busy
@@ -152,6 +193,11 @@ private:
     std::vector<int> read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have);
     void read_program_params_job(const std::string& prog_no);
     void set_param_now(const Zone& z, const SampleParam& p, int v);
+    bool current_param(const Zone& z, const SampleParam& p, int& out);   // the value the zone has now (the bank's when it overrides)
+    void set_prog_param_now(const std::string& prog_no, const std::vector<int>& P, int value, int size);
+    void set_fx_param_now(const std::string& prog_no, int e, int k, int value);
+    void record(const std::string& label, const std::string& key, std::function<void()> undo, std::function<void()> redo);
+    void forget_history() { std::lock_guard<std::recursive_mutex> l(m); hist_.clear(); }
     void set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v);
     std::vector<std::string> import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key);
     std::vector<int16_t> read_wave(const std::string& wave);   // the wave dump (WD): the 16-bit words of a wave
@@ -161,6 +207,7 @@ private:
     void loop_remix_job(const Zone& z, int variation, int slices);
     std::string run_keys(const std::vector<std::string>& steps, int timeout_ms);   // a key script to its end: "" or what failed
     void rename_sample_job(const std::string& from, const std::string& to);
+    void bank_link_job(const std::string& bank, const std::string& sample, bool on);
     void rename_program_job(const std::string& prog_no, const std::string& to);
 
     Processor& proc;
@@ -174,6 +221,11 @@ private:
     std::deque<Bytes> inbox_;                          // whole SysEx messages not yet waited for (worker thread)
     Bytes in_buf_;
     std::string reading_pp_;
+    EditHistory hist_;                                 // (lock m)
+    struct WaveCache { std::vector<int16_t> l, r; int state = 0; };
+    std::map<std::string, WaveCache> waves_;           // by sample name (lock m)
+    std::vector<std::pair<int, int>> clip_;            // (index in ed::sample_params(), value)
+    std::string clip_group_, clip_from_;
     juce::WaitableEvent idle_;
     std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

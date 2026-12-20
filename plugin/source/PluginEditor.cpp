@@ -652,6 +652,7 @@ void Editor::timerCallback()
 Editor::~Editor()
 {
     editor_keep_geometry();
+    proc.remember_layout();
     settings_win.reset();
     settings_holder.reset();
     settings.reset();
@@ -700,7 +701,7 @@ void Editor::editor_show(bool on)
     if (!editor) {
         editor = std::make_unique<EditorView>(proc);
         editor->set_size_pct(std::clamp(proc.ed_size.load(), 50, 300));
-        editor->on_size = [this](int pct) { proc.ed_size = pct; editor_rescale(); };
+        editor->on_size = [this](int pct) { proc.ed_size = pct; editor_rescale(); proc.remember_layout(); };
         editor_holder = std::make_unique<EditorHolder>(*editor);
     }
     editor_rescale();
@@ -736,7 +737,7 @@ void Editor::editor_keep_geometry()
 void Editor::editor_rescale()
 {
     if (!editor_holder) return;
-    const float s = float(std::max(0.5, getWidth() / 1400.0) * std::clamp(proc.ed_size.load(), 50, 300) / 100.0);
+    const float s = float(std::max(0.5, panel.getWidth() / 1400.0) * std::clamp(proc.ed_size.load(), 50, 300) / 100.0);
     if (std::fabs(s - editor_holder->scale()) < 1e-3f) return;
     editor_holder->set_scale(s);
     if (!editor_win) return;
@@ -750,8 +751,13 @@ void Editor::editor_rescale()
 
 void Editor::resized()
 {
-    panel.setBounds(getLocalBounds());
-    proc.editor_width = getWidth();
+    // The panel keeps the artwork's proportions and sits at the top; if the host gives the window another shape (it can: a window size kept
+    // from an earlier session, another display scale) the rest is this editor's own colour, not the host's white.
+    const double aspect = double(PanelView::kVbW) / double(PanelView::kVbH);
+    const bool fits = getHeight() + 1 >= int(std::lround(getWidth() / aspect));   // (a pixel of rounding is no mismatch)
+    const int w = std::max(1, fits ? getWidth() : int(std::floor(getHeight() * aspect)));
+    panel.setBounds(0, 0, w, std::min(getHeight(), int(std::lround(w / aspect))));
+    proc.editor_width = w;
     editor_rescale();
 }
 
@@ -768,7 +774,7 @@ void Editor::settings_show(bool on)
 {
     if (!on) { if (settings_win) settings_win->setVisible(false); panel.grabKeyboardFocus(); return; }
     if (proc.set_size.load() <= 0)                      // (the first time: as big as the panel draws it)
-        proc.set_size = int(std::lround(std::clamp(getWidth() / 1400.0, 0.75, 3.0) * 100));
+        proc.set_size = int(std::lround(std::clamp(panel.getWidth() / 1400.0, 0.75, 3.0) * 100));
     if (!settings) {
         settings = std::make_unique<SettingsPanel>(proc);
         settings_holder = std::make_unique<EditorHolder>(*settings);
@@ -778,6 +784,7 @@ void Editor::settings_show(bool on)
         settings->on_size = [this](int pct) {
             const float was = settings_holder->scale();
             proc.set_size = pct;
+            proc.remember_layout();
             settings_rescaling = true;                  // (the window keeps what it shows: both sides grow with Size)
             const float s = pct / 100.0f;
             settings_holder->set_scale(s);
@@ -826,6 +833,7 @@ void Editor::settings_dragged()
     const int pct = std::clamp(int(std::lround(settings_holder->getWidth() * 100.0 / SettingsPanel::kWidth)), 75, 300);
     if (pct == proc.set_size.load() && std::fabs(settings_holder->scale() - pct / 100.0f) < 1e-3f) return;
     proc.set_size = pct;
+    proc.remember_layout();
     settings_holder->set_scale(settings_holder->getWidth() / float(SettingsPanel::kWidth));
     settings->show_size(pct);
 }

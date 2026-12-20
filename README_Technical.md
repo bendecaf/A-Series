@@ -139,7 +139,7 @@ From the top:
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.4". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.5". |
 
 **New disk size:**
 
@@ -465,6 +465,22 @@ The editor appears under the panel (`web/aseries_editor.js`, built in).
   - Click a zone to edit every sample parameter (mapping, pitch, filter, amplitude, LFO, wave, outputs, controls) and the program's
     offsets for it.
   - Drag a sample or bank from the lists onto the map to put it in the program; **Remove from program** (or Delete) takes it out.
+  - A sample that belongs to a bank has **Take out of bank** under its name (Mapping), and a list of the samples that are in no bank
+    with **Add to bank** to put another one in. The editor sends the sampler's link message (`F0 43 1n 58 04`, bank, sample, 1 or 0 -
+    the one that links a sample to a program, with the bank as the upper object, as the old bZone editor did); a sample taken out stays
+    in memory as one of its own, and the sampler ignores a link for a sample that is in another bank (one bank at most). The bank, and so
+    every program that uses it, keeps the others. (Remove from program takes the whole bank out of the program; the sampler's
+    COMMAND > DELETE and MOVE work on a whole sample or bank.)
+  - **Wave** tab: the wave is read from the sampler the first time the tab is shown and drawn with the start, loop start, loop end and end
+    as markers to drag (the wheel zooms, a drag on the wave moves along it, a double click shows it whole; "Snap to zero crossing" puts a
+    marker on the nearest rising zero crossing). The new points are sent when the drag ends. **Save as WAV** writes the sample with its
+    sampling rate, original key and loop.
+  - **Undo / redo** (Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z or Y, or the row at the top): sample, easy-edit, program and effect parameters; a knob
+    dragged is one step. The list is cleared when the memory is read again or a link, import, trim, remix or rename changes it.
+  - **Copy / paste of a page** (Ctrl/Cmd+C and V, or the row on each page of a sample): the settings of the page onto another sample.
+    The key and velocity range, the original key and the Wave page are left out (they belong to one sample and its wave). **Save this page
+    to a file / Load a page from a file** keep a page as a text file (`ZoneTemplate.h`, "A-Series zone settings 1").
+  - Files dropped on the editor are mapped by the note in their names when every file has one (`kick_C3.wav`, `Piano F#2.wav`; C3 = 60).
   - Click the keys under the map to play.
 - **Whole program:** level, transpose, portamento and the effect connection (Program); the effects with every parameter of each
   type, named as on the sampler's screen (Effects); the program LFO and step wave; the four program controls; the AD input; the
@@ -513,7 +529,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.4` → `0.7.4`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.5` → `0.7.5`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):

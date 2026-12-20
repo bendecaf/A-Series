@@ -226,6 +226,12 @@ void Processor::load_settings()
     // the LCD and the framebuffer's look the user chose last: what a new instance starts with (a project's own look overrides it, setStateInformation)
     set_look(false, {pf.getIntValue("lcd_contrast", 50), pf.getIntValue("lcd_hue", 0), pf.getBoolValue("lcd_inv", false)});
     set_look(true, {pf.getIntValue("fb_contrast", 50), pf.getIntValue("fb_hue", 100), pf.getBoolValue("fb_inv", true)});
+    // the sizes last used (a project's own, when it has them, replace these in setStateInformation)
+    editor_width = pf.getIntValue("ui_width", 0);
+    ed_w = pf.getIntValue("ui_ed_w", 1200);
+    ed_h = pf.getIntValue("ui_ed_h", 760);
+    ed_size = pf.getIntValue("ui_ed_size", 100);
+    set_size = pf.getIntValue("ui_set_size", 0);
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
@@ -235,6 +241,17 @@ void Processor::load_settings()
 }
 
 // the look as the settings page last set it, into the settings file (every new instance starts from it; a saved project keeps its own)
+void Processor::remember_layout()
+{
+    juce::PropertiesFile pf(settings_dir().getChildFile("A-Series.settings"), settings_options());
+    pf.setValue("ui_width", editor_width.load());
+    pf.setValue("ui_ed_w", ed_w.load());
+    pf.setValue("ui_ed_h", ed_h.load());
+    pf.setValue("ui_ed_size", ed_size.load());
+    pf.setValue("ui_set_size", set_size.load());
+    pf.saveIfNeeded();
+}
+
 void Processor::remember_look()
 {
     juce::PropertiesFile pf(settings_dir().getChildFile("A-Series.settings"), settings_options());
@@ -1470,6 +1487,20 @@ juce::File Processor::floppy_file() const
     return media_.floppy.empty() ? juce::File() : media_.floppy_file;
 }
 
+// The firmware lists the SCSI bus once: the first time a DISK page asks (a scan of ids 0-7 and an INQUIRY of each target, about 5 s of
+// machine time), after which a word at 0x16B1A88 stays 1 ("scanned") and DISK-Disk / PgmLoad / SmpLoad answer from the list it made.  A CD
+// (or a disk) put on the bus after that stayed out of the list until the machine was reset.  A unit's bus is not hot-plugged, so there is
+// no firmware route for it; clearing the word is what the page's own reset does (the code at 0x15D2CA), and the next time a DISK page
+// is entered or redrawn the firmware scans the bus again and takes the list from what is there.  Firmware V2 (0475mst1) only: the three
+// code words that address the flag are checked, as the Bulk Protect byte's are.
+void scsi_rescan(a4000::Board& b)
+{
+    constexpr uint32_t kScanned = 0x016B1A88u;
+    if (b.read32(0x15D378) != kScanned || b.read32(0x15D52C) != kScanned || b.read32(0x15D6C8) != kScanned) return;
+    b.write8(kScanned, 0);
+    b.write8(kScanned + 1, 0);
+}
+
 // ---- SCSI 0 (a hard-disk image) and 4 (a CD-ROM image): what the A4000 writes to a hard disk goes into its file at once
 juce::String Processor::mount_hd(const juce::File& f)
 {
@@ -1484,6 +1515,7 @@ juce::String Processor::mount_hd(const juce::File& f)
         e.board->detach_scsi(kHdId);
         e.board->attach_scsi_host(kHdId, file->size, [file](uint64_t o, uint8_t* d, size_t n) { file->read(o, d, n); }, false,
                                   [file](uint64_t o, const uint8_t* q, size_t n) { file->write(o, q, n); });
+        scsi_rescan(*e.board);
     });
     return f.getFileName() + ": HARD DISK, SCSI 0" + (file->writable ? juce::String() : juce::String(" (read-only file: saves are lost)"));
 }
@@ -1501,6 +1533,7 @@ juce::String Processor::mount_cd(const juce::File& f)
     queue([img](Engine& e) {
         e.board->detach_scsi(kCdId);
         e.board->attach_scsi_cd(kCdId, img);
+        scsi_rescan(*e.board);
     });
     return f.getFileName() + ": CD-ROM, SCSI 4";
 }
@@ -1515,7 +1548,7 @@ juce::String Processor::unmount(int id)
         else return {};
     }
     if (was.isEmpty()) return "SCSI " + juce::String(id) + " is empty";
-    queue([id](Engine& e) { e.board->detach_scsi(id); });
+    queue([id](Engine& e) { e.board->detach_scsi(id); scsi_rescan(*e.board); });
     return was + " out";
 }
 
