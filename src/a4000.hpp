@@ -164,6 +164,16 @@ public:
     const std::map<uint32_t, Unmapped> &unmapped() const { return unmapped_; }
     const std::map<uint32_t, Unmapped> *slave_unmapped() const;
 
+    bool aux_out() const;
+    bool output_mutes() const;
+    bool fast() const;
+    unsigned midi_speed() const;
+    // Whole-machine snapshot (CPU, SWP30B, RAM, peripherals, sparse wave_ram; external disk images stay host-owned).
+    // load_state() is failure-atomic: any failure leaves the live Board untouched. Restore is instantaneous (callers
+    // loading under live audio should fade/reset downstream resamplers); host fast-forward (set_fast) is cleared on load.
+    bool save_state(std::vector<uint8_t> &out);
+    bool load_state(const uint8_t *data, size_t size, std::string *err = nullptr);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> p_;
