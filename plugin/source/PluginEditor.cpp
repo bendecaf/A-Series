@@ -15,11 +15,11 @@
 namespace aseries {
 
 namespace {
-const juce::Colour kBg(0xF0262A33), kText(0xFFE8E8E8), kDim(0xFF9AA0AA);
+const juce::Colour kBg(0xF0262A33), kText(0xFFE8E8E8), kDim(0xFF9AA0AA), kAmber(0xFFE0A84B);
 const char* kRowNames[3] = {"Firmware folder", "Library folder", "Folder as SCSI drive"};
 const char* kRowHints[3] = {"0475mst1.pgm (and 0475slv1.pgm for the A5000)", "the file browser's FILES: floppies, zips, CD and disk images, samples",
                             "a hard disk the sampler reads and saves to"};
-const int kSimm[4] = {0, 32, 64, 128};
+const char* kStateThreshLabels[6] = {"Never (keep in DAW)", "Always (save to disk)", "Above 4 MB", "Above 36 MB", "Above 68 MB", "Above 128 MB"};
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------- a display's look
@@ -148,15 +148,42 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     size_label.setTooltip(scsi_size.getTooltip());
     machine.addItem("A5005 (the A5000: 0475mst1.pgm + 0475slv1.pgm)", 1);
     machine.addItem("A4004 (the A4000: 0475mst1.pgm)", 2);
-    simm.addItem("4 MB (on the board)", 1);
-    simm.addItem("36 MB", 2);
-    simm.addItem("68 MB", 3);
-    simm.addItem("128 MB", 4);
+    simm.addItem("4 MB (on the board)", 1);            // item id = sample_ram_mb + 1
+    simm.addItem("36 MB", 33);
+    simm.addItem("68 MB", 65);
+    simm.addItem("128 MB", 129);
     machine.setTooltip("The sampler restarts");
     simm.setTooltip("The sampler restarts");
-    machine.onChange = [this] { apply_now(true); };
-    simm.onChange = [this] { apply_now(true); };
-    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load, &dac_model}) { t->setColour(juce::ToggleButton::textColourId, kText); t->onClick = [this] { apply_now(false); }; }
+    machine.onChange = [this] { apply_machine(); };
+    simm.onChange = [this] { apply_machine(); };
+    for (int i = 0; i < 6; i++) state_thresh.addItem(kStateThreshLabels[i], i + 1);
+    state_thresh.setTooltip("When this instance's compressed state exceeds this size, save it as an .asst file in Project directory instead of inside the DAW project.");
+    state_thresh_label.setTooltip(state_thresh.getTooltip());
+    state_thresh.onChange = [this] {
+        const int id = state_thresh.getSelectedId();
+        if (id >= 1 && id <= 6) proc.set_state_threshold_mb(kStateThresholdTiers[id - 1]);
+        refresh_state_controls(true);
+    };
+    project_dir_label.setTooltip("Folder for this project's .asst state files (saved per plug-in instance).");
+    project_dir_path.setColour(juce::Label::backgroundColourId, juce::Colour(0xFF1B1E25));
+    project_dir_path.setColour(juce::Label::outlineColourId, juce::Colour(0xFF454C5A));
+    project_dir_path.setMinimumHorizontalScale(1.0f);
+    project_dir_choose.setTooltip("Choose the folder where this instance saves or locates external .asst state files.");
+    project_dir_clear.setTooltip("Clear this instance's project directory.");
+    project_dir_choose.onClick = [this] { choose_project_dir(); };
+    project_dir_clear.onClick = [this] { proc.set_project_dir({}); refresh_state_controls(true); };
+    machine.setComponentID("machine");
+    simm_label.setComponentID("simm_label");
+    simm.setComponentID("simm");
+    state_thresh_label.setComponentID("state_thresh_label");
+    state_thresh.setComponentID("state_thresh");
+    project_dir_label.setComponentID("project_dir_label");
+    project_dir_path.setComponentID("project_dir_path");
+    project_dir_choose.setComponentID("project_dir_choose");
+    project_dir_clear.setComponentID("project_dir_clear");
+    dac_model.setComponentID("dac_model");
+    rows[2].path.setComponentID("scsi_folder_path");
+    for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load, &dac_model}) { t->setColour(juce::ToggleButton::textColourId, kText); t->onClick = [this] { apply_options(); }; }
     turbo.setTooltip("The first 12 s of machine time after a restart");
     dac_model.setTooltip("On: the sound reaches the host's rate as the unit's DACs and output stage shape it (no aliasing, a slight roll-off "
                          "above 10 kHz, the unit's own 0.7 ms filter delay), and the outputs mute when the firmware or a reset mutes them. "
@@ -167,7 +194,7 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     multi.onChange = [this] { proc.set_multi_out(multi.getSelectedId() == 2); };
     multi_note.setText("AS1-AS6, DIGITAL OUT, ASSIGNABLE OUT L/R on outputs 2-6", juce::dontSendNotification);
     multi_note.setFont(juce::Font(12.5f));
-    for (juce::Label* l : {&machine_label, &simm_label, &id_label, &size_label, &internal_label, &internal_info, &floppy_state, &status, &note, &kept, &multi_label}) l->setColour(juce::Label::textColourId, kText);
+    for (juce::Label* l : {&machine_label, &simm_label, &state_thresh_label, &project_dir_label, &id_label, &size_label, &internal_label, &internal_info, &floppy_state, &status, &note, &kept, &multi_label}) l->setColour(juce::Label::textColourId, kText);
     multi_note.setColour(juce::Label::textColourId, kDim);
     for (int i = 0; i < 3; i++) rows[i].name.setColour(juce::Label::textColourId, kText);
     for (juce::Label* l : {&note, &kept}) { l->setColour(juce::Label::textColourId, kDim); l->setFont(juce::Font(12.5f)); }
@@ -194,10 +221,13 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     version.setFont(juce::Font(14.0f));
     version.setColour(juce::Label::textColourId, kDim);
     for (int p : {75, 90, 100, 110, 125, 150, 175, 200, 250, 300}) size_box.addItem("Size " + juce::String(p) + "%", p);
+    show_size(100);
     size_box.setTooltip("How big Settings is drawn (its own, not the panel's); dragging the window's width zooms it too");
     size_box.onChange = [this] { if (size_box.getSelectedId() > 0 && on_size) on_size(size_box.getSelectedId()); };
     for (juce::Component* c : {(juce::Component*)&size_box, (juce::Component*)&h_displays, (juce::Component*)&lcd_look, (juce::Component*)&fb_look,
                                (juce::Component*)&h_machine, (juce::Component*)&machine_label, (juce::Component*)&machine, (juce::Component*)&simm_label, (juce::Component*)&simm,
+                               (juce::Component*)&state_thresh_label, (juce::Component*)&state_thresh,
+                               (juce::Component*)&project_dir_label, (juce::Component*)&project_dir_path, (juce::Component*)&project_dir_choose, (juce::Component*)&project_dir_clear,
                                (juce::Component*)&h_floppy, (juce::Component*)&floppy_state, (juce::Component*)&insert, (juce::Component*)&eject, (juce::Component*)&clear_lib,
                                (juce::Component*)&h_options, (juce::Component*)&writeback, (juce::Component*)&turbo, (juce::Component*)&fast_load, (juce::Component*)&dac_model,
                                (juce::Component*)&multi_label, (juce::Component*)&multi, (juce::Component*)&multi_note,
@@ -220,22 +250,121 @@ Settings SettingsPanel::edited() const
     return s;
 }
 
-void SettingsPanel::apply_now(bool restart)
+void SettingsPanel::apply_options()
 {
     Settings s = proc.settings();
-    const bool a5 = machine.getSelectedId() == 1;
-    const int mb = kSimm[juce::jlimit(0, 3, simm.getSelectedId() - 1)];
-    const bool fw_changed = paths[0] != s.fw_folder;
-    restart = (restart && (a5 != s.a5000 || mb != s.simm)) || fw_changed;
-    s.fw_folder = paths[0];
-    s.a5000 = a5;
-    s.simm = mb;
     s.writeback = writeback.getToggleState();
     s.turbo_boot = turbo.getToggleState();
     s.fast_load = fast_load.getToggleState();
     s.dac_model = dac_model.getToggleState();
-    proc.set_settings(s, restart);
-    if (restart) say(juce::String(a5 ? "A5005" : "A4004") + ": restarting...");
+    proc.set_settings(s, false);
+}
+
+void SettingsPanel::apply_machine()
+{
+    const bool a5 = machine.getSelectedId() == 1;
+    const int sel_id = simm.getSelectedId();
+    const int mb = sel_id > 0 ? (sel_id - 1) : proc.active_simm();
+    const bool changed = a5 != proc.active_a5000() || mb != proc.active_simm();
+    proc.set_instance_machine(a5, mb, true);
+    ui_seq_seen_ = proc.ui_state_seq();
+    if (changed) say(juce::String(a5 ? "A5005" : "A4004") + ": restarting...");
+}
+
+void SettingsPanel::sync_machine_and_state()
+{
+    machine.setSelectedId(proc.active_a5000() ? 1 : 2, juce::dontSendNotification);
+    const int active_mb = proc.active_simm();
+    if (active_mb == 0 || active_mb == 32 || active_mb == 64 || active_mb == 128)
+        simm.setSelectedId(active_mb + 1, juce::dontSendNotification);
+    else {
+        simm.setSelectedId(0, juce::dontSendNotification);
+        simm.setText(juce::String(active_mb + 4) + " MB (" + juce::String(active_mb) + " MB SIMM)", juce::dontSendNotification);
+    }
+    multi.setSelectedId(proc.multi_out.load() ? 2 : 1, juce::dontSendNotification);
+    lcd_look.refresh();
+    fb_look.refresh();
+    refresh_state_controls(true);
+}
+
+void SettingsPanel::refresh_state_controls(bool recheck_dir)
+{
+    const int th = proc.state_threshold_mb();
+    int tid = 1;
+    for (int i = 0; i < 6; i++) if (kStateThresholdTiers[i] == th) tid = i + 1;
+    state_thresh.setSelectedId(tid, juce::dontSendNotification);
+
+    const juce::String dir = proc.project_dir();
+    if (recheck_dir || dir != checked_proj_dir_) {
+        checked_proj_dir_ = dir;
+        checked_proj_dir_ok_ = dir.isNotEmpty() && juce::File(dir).isDirectory();
+    }
+    const Processor::StateStatus st = proc.state_status();
+    const bool dir_needed = th != kStateThresholdNever;
+    const bool dir_missing = dir.isNotEmpty() && !checked_proj_dir_ok_;
+    const bool amber = st.missing_dir_warn || st.missing_file_warn || (dir_needed && (dir.isEmpty() || dir_missing));
+
+    if (dir.isNotEmpty()) {
+        project_dir_path.setText(dir, juce::dontSendNotification);
+        project_dir_path.setColour(juce::Label::textColourId, amber ? kAmber : kText);
+    } else if (st.missing_file_warn && st.state_file.isNotEmpty()) {
+        project_dir_path.setText("(missing: " + st.state_file + ")", juce::dontSendNotification);
+        project_dir_path.setColour(juce::Label::textColourId, kAmber);
+    } else if (dir_needed) {
+        project_dir_path.setText(juce::String::fromUTF8("(choose a folder \xe2\x80\x94 saves in DAW until set)"), juce::dontSendNotification);
+        project_dir_path.setColour(juce::Label::textColourId, kAmber);
+    } else {
+        project_dir_path.setText(juce::String::fromUTF8("(optional \xe2\x80\x94 needed when saving state to disk)"), juce::dontSendNotification);
+        project_dir_path.setColour(juce::Label::textColourId, kDim);
+    }
+    project_dir_path.setColour(juce::Label::outlineColourId, amber ? kAmber : juce::Colour(0xFF454C5A));
+    if (st.note.isNotEmpty()) project_dir_path.setTooltip(st.note);
+    else if (dir_needed && dir_missing) project_dir_path.setTooltip("Folder does not exist; saves will stay inside the DAW project until fixed.");
+    else if (dir_needed && dir.isEmpty()) project_dir_path.setTooltip("No project directory chosen; saves will stay inside the DAW project until set.");
+    else if (dir.isNotEmpty()) project_dir_path.setTooltip(dir);
+    else project_dir_path.setTooltip(project_dir_label.getTooltip());
+
+    juce::String warn;
+    if ((st.missing_dir_warn || st.missing_file_warn) && st.note.isNotEmpty())
+        warn = st.note;
+    else if (dir_needed && dir_missing)
+        warn = "Project directory does not exist; saves stay inside DAW project until fixed.";
+
+    if (warn != active_state_warn_) {
+        active_state_warn_ = warn;
+        if (warn.isNotEmpty()) {
+            note_is_transient_ = false;
+            update_note_display();
+        } else if (!note_is_transient_) {
+            update_note_display();
+        }
+    } else if (!note_is_transient_) {
+        update_note_display();
+    }
+
+    project_dir_choose.setEnabled(true);
+    project_dir_clear.setEnabled(dir.isNotEmpty());
+}
+
+void SettingsPanel::say(const juce::String& t)
+{
+    note_is_transient_ = t.isNotEmpty();
+    note.setColour(juce::Label::textColourId, kDim);
+    note.setText(t, juce::dontSendNotification);
+    note_at = juce::Time::getMillisecondCounter();
+    if (!note_is_transient_) update_note_display();
+}
+
+void SettingsPanel::update_note_display()
+{
+    if (note_is_transient_) return;
+    if (active_state_warn_.isNotEmpty()) {
+        note.setColour(juce::Label::textColourId, kAmber);
+        note.setText(active_state_warn_, juce::dontSendNotification);
+    } else {
+        note.setColour(juce::Label::textColourId, kDim);
+        note.setText({}, juce::dontSendNotification);
+    }
 }
 
 void SettingsPanel::load()
@@ -248,21 +377,19 @@ void SettingsPanel::load()
         for (int i = 0; i < 6; i++) if (kScsiMb[i] == s.scsi_mb) k = i + 1;
         scsi_size.setSelectedId(k, juce::dontSendNotification);
     }
-    machine.setSelectedId(s.a5000 ? 1 : 2, juce::dontSendNotification);
-    int k = 4;
-    for (int i = 0; i < 4; i++) if (kSimm[i] == s.simm) k = i + 1;
-    simm.setSelectedId(k, juce::dontSendNotification);
     writeback.setToggleState(s.writeback, juce::dontSendNotification);
     turbo.setToggleState(s.turbo_boot, juce::dontSendNotification);
     fast_load.setToggleState(s.fast_load, juce::dontSendNotification);
     dac_model.setToggleState(s.dac_model, juce::dontSendNotification);
-    multi.setSelectedId(proc.multi_out.load() ? 2 : 1, juce::dontSendNotification);
-    note.setText({}, juce::dontSendNotification);
-    refresh();
+    note_is_transient_ = false;
+    active_state_warn_.clear();
+    sync_machine_and_state();
+    ui_seq_seen_ = proc.ui_state_seq();
+    refresh(false);
     timerCallback();
 }
 
-void SettingsPanel::refresh()
+void SettingsPanel::refresh(bool include_state)
 {
     lcd_look.refresh();
     fb_look.refresh();
@@ -270,6 +397,82 @@ void SettingsPanel::refresh()
         rows[i].path.setText(paths[i].isEmpty() ? juce::String("(") + kRowHints[i] + ")" : paths[i], juce::dontSendNotification);
         rows[i].path.setColour(juce::Label::textColourId, paths[i].isEmpty() ? kDim : kText);
     }
+    if (include_state) refresh_state_controls(true);
+}
+
+void SettingsPanel::choose_project_dir()
+{
+    const juce::String cur = proc.project_dir();
+    const juce::File start = cur.isNotEmpty() ? juce::File(cur) : juce::File(proc.settings().library);
+    const juce::String missing = proc.missing_state_file();
+    const juce::String title = missing.isNotEmpty() ? ("Locate folder containing " + missing) : juce::String("Project directory");
+    chooser = std::make_unique<juce::FileChooser>(title, start);
+    juce::Component::SafePointer<SettingsPanel> sp(this);
+    chooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories, [sp](const juce::FileChooser& c) {
+        if (!sp) return;
+        const juce::File f = c.getResult();
+        if (f == juce::File()) return;
+        sp->proc.set_project_dir(f.getFullPathName());
+        sp->refresh_state_controls(true);
+        if (!sp->proc.can_recover_missing_state()) {
+            const juce::String still_missing = sp->proc.missing_state_file();
+            if (still_missing.isNotEmpty()) {
+                juce::AlertWindow::showAsync(
+                    juce::MessageBoxOptions()
+                        .withIconType(juce::MessageBoxIconType::WarningIcon)
+                        .withTitle("Saved State Not Found")
+                        .withMessage("Saved state \"" + still_missing + "\" was not found in this folder. Keep looking for it, or start saving the sampler's current memory here instead?")
+                        .withButton("Save current memory")
+                        .withButton("Keep looking")
+                        .withAssociatedComponent(sp.getComponent()),
+                    [sp](int r) {
+                        if (!sp) return;
+                        if (r == 1) {
+                            sp->proc.dismiss_missing_state();
+                            sp->refresh_state_controls(true);
+                            sp->say("Future saves will store current sampler memory in this folder");
+                        }
+                    });
+            }
+            return;
+        }
+        if (sp->proc.status() == Processor::Status::NeedFirmware) {
+            if (sp->proc.recover_missing_state()) {
+                sp->sync_machine_and_state();
+                sp->ui_seq_seen_ = sp->proc.ui_state_seq();
+                sp->say("Found saved state; will restore once firmware is set");
+            } else {
+                sp->refresh_state_controls(true);
+                sp->say(sp->proc.last_note().isNotEmpty() ? sp->proc.last_note() : "Could not restore saved state");
+            }
+            return;
+        }
+        const juce::String fname = sp->proc.missing_state_file();
+        juce::AlertWindow::showAsync(
+            juce::MessageBoxOptions()
+                .withIconType(juce::MessageBoxIconType::QuestionIcon)
+                .withTitle("Restore Saved State")
+                .withMessage("Found saved state \"" + fname + "\" in this folder. Restore it now? This restarts the sampler and replaces its current memory.")
+                .withButton("Restore")
+                .withButton("Keep current")
+                .withAssociatedComponent(sp.getComponent()),
+            [sp](int r) {
+                if (!sp) return;
+                if (r == 1) {
+                    if (sp->proc.recover_missing_state()) {
+                        sp->sync_machine_and_state();
+                        sp->ui_seq_seen_ = sp->proc.ui_state_seq();
+                        sp->say("Restoring saved state...");
+                    } else {
+                        sp->refresh_state_controls(true);
+                        sp->say(sp->proc.last_note().isNotEmpty() ? sp->proc.last_note() : "Could not restore saved state");
+                    }
+                } else {
+                    sp->proc.dismiss_missing_state();
+                    sp->refresh_state_controls(true);
+                }
+            });
+    });
 }
 
 void SettingsPanel::choose(int row)
@@ -306,9 +509,15 @@ void SettingsPanel::insert_floppy()
 
 void SettingsPanel::timerCallback()
 {
+    if (const uint32_t seq = proc.ui_state_seq(); seq != ui_seq_seen_) {
+        ui_seq_seen_ = seq;
+        sync_machine_and_state();
+    } else {
+        refresh_state_controls(false);
+    }
     juce::String s;
     switch (proc.status()) {
-    case Processor::Status::Running: s = proc.settings().a5000 ? "A5005 running." : "A4004 running."; break;
+    case Processor::Status::Running: s = proc.is_a5000() ? "A5005 running." : "A4004 running."; break;
     case Processor::Status::Booting: s = "Starting..."; break;
     default: s = proc.status_text(); break;
     }
@@ -323,7 +532,10 @@ void SettingsPanel::timerCallback()
                          juce::dontSendNotification);
     eject.setEnabled(fl.isNotEmpty());
     clear_lib.setEnabled(n > 0);
-    if (note.getText().isNotEmpty() && juce::Time::getMillisecondCounter() - note_at > 8000) note.setText({}, juce::dontSendNotification);
+    if (note_is_transient_ && juce::Time::getMillisecondCounter() - note_at > 8000) {
+        note_is_transient_ = false;
+        update_note_display();
+    }
 }
 
 void SettingsPanel::resized()
@@ -337,11 +549,30 @@ void SettingsPanel::resized()
     h_displays.setBounds(L, h_displays.getY(), R - L - 150, hh);
     lcd_look.setBounds(L, y, R - L, 30); y += 34;
     fb_look.setBounds(L, y, R - L, 30); y += 30 + 10;
+    const int avail = R - L;
     heading(h_machine);
     machine_label.setBounds(L, y, 156, rh);
-    machine.setBounds(L + 156, y, R - L - 156, rh); y += rh + gap;
+    machine.setBounds(L + 156, y, avail - 156, rh); y += rh + gap;
     simm_label.setBounds(L, y, 156, rh);
-    simm.setBounds(L + 156, y, 200, rh); y += rh + 10;
+    if (avail >= 660) {
+        simm.setBounds(L + 156, y, 182, rh);
+        state_thresh_label.setJustificationType(juce::Justification::centredRight);
+        state_thresh_label.setBounds(L + 156 + 182 + 6, y, 118, rh);
+        state_thresh.setBounds(L + 468, y, avail - 468, rh);
+        y += rh + gap;
+    } else {
+        simm.setBounds(L + 156, y, std::min(200, avail - 156), rh);
+        y += rh + gap;
+        state_thresh_label.setJustificationType(juce::Justification::centredLeft);
+        state_thresh_label.setBounds(L, y, 156, rh);
+        state_thresh.setBounds(L + 156, y, avail - 156, rh);
+        y += rh + gap;
+    }
+    project_dir_label.setBounds(L, y, 156, rh);
+    project_dir_clear.setBounds(R - 60, y, 60, rh);
+    project_dir_choose.setBounds(R - 60 - 6 - 84, y, 84, rh);
+    project_dir_path.setBounds(L + 156, y, R - 60 - 12 - 84 - (L + 156), rh);
+    y += rh + 10;
     heading(h_floppy);
     floppy_state.setBounds(L, y, R - L, rh); y += rh + gap;
     insert.setBounds(L, y, 170, rh);
