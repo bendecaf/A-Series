@@ -170,6 +170,7 @@ private:
     std::condition_variable q_cv_;
     std::deque<std::function<void()>> q_;
     bool quit_ = false, ed_on_ = false;
+    uint64_t ed_gen_ = 0;
     std::deque<Bytes> inbox_;                          // whole SysEx messages not yet waited for (worker thread)
     Bytes in_buf_;
     std::string reading_pp_;

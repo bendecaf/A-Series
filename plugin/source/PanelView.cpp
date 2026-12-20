@@ -139,7 +139,7 @@ struct PanelView::Impl {
     {
         pot_doc[0] = lunasvg::Document::loadFromData(BinaryData::pot_master_svg, size_t(BinaryData::pot_master_svgSize));
         pot_doc[1] = lunasvg::Document::loadFromData(BinaryData::pot_rec_svg, size_t(BinaryData::pot_rec_svgSize));
-        load_art(proc.settings().a5000);
+        load_art(proc.active_a5000());
     }
     // Settings' Select A4004 / A5005: the A5000 shows the A5005 panel, the A4000 the A4004's (tools/capture_plugin_art.js)
     void load_art(bool a5)
@@ -585,8 +585,9 @@ void PanelView::timerCallback()
     if (m.stale()) dirty = true;
     m.proc.flush_enc_midi();
     if (const int le = m.proc.enc_midi.learning(); le != m.learn_seen || le >= 0) { m.learn_seen = le; dirty = true; }   // (the ring blinks)
-    if (const Settings set = m.proc.settings(); int(set.a5000) != m.art_model || set.floppy_lib != m.lib_seen) {
-        if (int(set.a5000) != m.art_model) m.load_art(set.a5000);
+    const bool want_a5 = m.proc.active_a5000();
+    if (const Settings set = m.proc.settings(); int(want_a5) != m.art_model || set.floppy_lib != m.lib_seen) {
+        if (int(want_a5) != m.art_model) m.load_art(want_a5);
         if (set.floppy_lib != m.lib_seen) { m.lib_seen = set.floppy_lib; m.refresh_list(true); }
         dirty = true;
     }

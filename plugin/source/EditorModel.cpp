@@ -369,11 +369,20 @@ void EditorModel::worker()
             const bool got = ed_on_ ? q_cv_.wait_for(l, std::chrono::seconds(2), [this] { return quit_ || !q_.empty(); })
                                     : (q_cv_.wait(l, [this] { return quit_ || !q_.empty(); }), true);
             if (quit_) return;
-            if (!got || q_.empty()) { l.unlock(); proc.ed_mode(false); ed_on_ = false; continue; }
+            if (!got || q_.empty()) { l.unlock(); proc.ed_mode(false); ed_on_ = false; ed_gen_ = 0; continue; }
             fn = std::move(q_.front());
             q_.pop_front();
         }
-        if (!ed_on_ && proc.running()) { proc.ed_mode(true); ed_on_ = true; sleep_ms(60); }
+        if (proc.running()) {
+            const uint64_t g = proc.engine_gen();
+            if (!ed_on_ || g != ed_gen_) {
+                { std::lock_guard<std::recursive_mutex> ml(m); model_ = proc.is_a5000() ? "0475" : "0474"; }
+                proc.ed_mode(true);
+                ed_on_ = true;
+                ed_gen_ = g;
+                sleep_ms(60);
+            }
+        }
         fn();
     }
 }

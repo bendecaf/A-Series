@@ -22,8 +22,26 @@ class CdImage;
 // Format (docs/FIRMWARE_FORMAT.md): header with load / end address at 0x78 / 0x7C, a 256-word dictionary at 0x80, then blocks
 // of u16 length + compressed data from 0x280; each block is decoded on its own.
 bool decode_pgm(const std::vector<uint8_t> &file, std::vector<uint8_t> &image, uint32_t &load, std::string &err);
+// Write a file atomically (temp file in the same directory + flush + replace), with UTF-8 paths on every platform.
+// Does not create missing parent directories.
+bool write_atomic_file(const std::string &path, const uint8_t *data, size_t size);
 // Write a settings EEPROM image atomically (temp file + replace), with UTF-8 paths on every platform.
 bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size);
+
+// Verified header metadata extracted from a Board::save_state() snapshot without constructing a Board.
+struct StateInfo {
+    uint32_t cpu_hz = 0;
+    uint8_t dip = 0;
+    uint8_t slave_dip = 0;
+    bool a5000 = false;
+    bool has_slave = false;
+    unsigned sample_ram_mb = 0;   // Options::sample_ram_mb: 0, 8, 16, 32, 64, or 128
+    uint64_t wave_ram_bytes = 0;
+    uint64_t master_flash_hash = 0;
+    uint64_t slave_flash_hash = 0;
+};
+bool inspect_state_header(const uint8_t *data, size_t size, StateInfo &out,
+                          std::string *err = nullptr, bool verify_payload = true);
 
 struct Options {
     uint32_t cpu_hz = 28000000;     // SCI BRR = 27 for 31.25 kbaud needs 28 MHz
@@ -145,6 +163,8 @@ public:
     static constexpr int kInputLead = 16, kInputMax = 8192;
     void audio_input(const int16_t *lr, size_t frames);
     size_t audio_input_queued() const;
+    // Discard queued host A/D input and unread serial/MIDI streams (used by DAW hosts after state restore).
+    void clear_host_inputs();
 
     uint64_t cycles() const;
     uint64_t disk_bytes() const;     // block data the FDC and the SPC moved so far (a load: a host may run the machine ahead; not the

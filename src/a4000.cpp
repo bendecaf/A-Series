@@ -113,7 +113,7 @@ FILE *open_eeprom_read(const std::string &path)
 
 }  // namespace
 
-bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size)
+bool write_atomic_file(const std::string &path, const uint8_t *data, size_t size)
 {
     if (path.empty() || path.find('\0') != std::string::npos || !data || size == 0) return false;
     static std::atomic<uint64_t> temp_seq{0};
@@ -123,6 +123,8 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
 #if defined(_WIN32)
     std::wstring wpath;
     if (!path_to_wide(path, wpath)) return false;
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
     const std::wstring wtmp = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"."
         + std::to_wstring(dso_tag) + L"." + std::to_wstring(seq);
     FILE *f = _wfopen(wtmp.c_str(), L"wb");
@@ -138,13 +140,13 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
         return false;
     }
     bool moved = false;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         const DWORD err = GetLastError();
-        if (attempt == 3 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
+        if (attempt == 7 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
         Sleep(DWORD(5 * (attempt + 1) + (seq & 7u)));
     }
     if (!moved) {
@@ -178,6 +180,11 @@ bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size
     }
     return true;
 #endif
+}
+
+bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size)
+{
+    return write_atomic_file(path, data, size);
 }
 
 // ---- the .pgm decoder --------------------------------------------------------------------------------------------------
@@ -1537,6 +1544,18 @@ void Board::eject_disk()
     p_->irq1_update();
 }
 std::string Board::take_midi_out() { std::string s; s.swap(p_->midi_out); return s; }
+void Board::clear_host_inputs()
+{
+    p_->ain.clear();
+    p_->ain_primed = false;
+    p_->ain_last[0] = p_->ain_last[1] = 0;
+    for (int k = 0; k < 2; ++k) {
+        p_->serial_in[k].clear();
+        p_->serial_pos[k] = 0;
+        p_->serial_next[k] = 0;
+    }
+    p_->midi_out.clear();
+}
 void Board::serial_input(const std::string &bytes, int port) { p_->serial_in[port == 1 ? 1 : 0] += bytes; }
 size_t Board::serial_pending(int port) const { const int k = port == 1 ? 1 : 0; return p_->serial_in[k].size() - p_->serial_pos[k]; }
 void Board::set_midi_in_speed(unsigned factor) { p_->midi_in_speed = factor ? factor : 1; }
@@ -1715,7 +1734,73 @@ uint64_t expected_swp_frames(uint64_t cycles, uint32_t cpu_hz)
     return cycles / cpu_hz * Board::kSampleRate + cycles % cpu_hz * Board::kSampleRate / cpu_hz;
 }
 
+bool wave_ram_bytes_to_simm_mb(uint64_t wave_ram_bytes, unsigned &simm_mb)
+{
+    switch (wave_ram_bytes) {
+    case 4ull << 20:   simm_mb = 0;   return true;
+    case 12ull << 20:  simm_mb = 8;   return true;
+    case 20ull << 20:  simm_mb = 16;  return true;
+    case 36ull << 20:  simm_mb = 32;  return true;
+    case 68ull << 20:  simm_mb = 64;  return true;
+    case 128ull << 20: simm_mb = 128; return true;
+    default:           return false;
+    }
+}
+
 }  // namespace
+
+bool inspect_state_header(const uint8_t *data, size_t size, StateInfo &out, std::string *err, bool verify_payload)
+{
+    out = StateInfo{};
+    auto fail = [&](const std::string &why) { if (err) *err = why; return false; };
+    if (!data || size < kBoardStateHeaderSize) return fail("saved state is too short");
+    if (std::memcmp(data, kBoardStateMagic, 8) != 0) return fail("not a saved A-Series board state");
+
+    const uint32_t ver = get_le32(data + 8);
+    if (ver != kBoardStateVersion) return fail("unsupported board state version (" + std::to_string(ver) + ")");
+    const uint32_t cpu_hz = get_le32(data + 12);
+    const uint64_t payload_bytes = get_le64(data + 16);
+    const uint64_t payload_hash = get_le64(data + 24);
+    const uint64_t master_flash_hash = get_le64(data + 32);
+    const uint64_t slave_flash_hash = get_le64(data + 40);
+    const uint64_t wave_ram_bytes = get_le64(data + 48);
+    const uint8_t flags = data[56];
+    const uint8_t dip = data[57];
+    const uint8_t slave_dip = data[58];
+    const uint8_t swp_backend = data[59];
+    const uint32_t chip_ver = get_le32(data + 60);
+
+    if (verify_payload) {
+        if (payload_bytes != uint64_t(size - kBoardStateHeaderSize)) return fail("saved state length mismatch");
+        if (fnv1a_64(data + kBoardStateHeaderSize, size_t(payload_bytes)) != payload_hash) return fail("saved state checksum mismatch");
+    }
+    if (payload_bytes == 0) return fail("saved state has empty payload");
+    if ((flags & 0xFCu) != kAbiFlags) return fail("saved on an incompatible host ABI");
+    if (swp_backend != kSwpBackendSmu2000) return fail("saved with a different SWP30 core (" + std::to_string(swp_backend) + ")");
+    if (chip_ver != kChipStateVersion) return fail("unsupported chip state version (" + std::to_string(chip_ver) + ")");
+    if (cpu_hz == 0) return fail("invalid CPU clock in saved state");
+
+    const bool want_a5000 = (flags & 1u) != 0;
+    const bool want_slave = (flags & 2u) != 0;
+    if (!want_a5000 && want_slave) return fail("invalid machine flags in saved state");
+    if (want_slave ? (slave_flash_hash == 0) : (slave_flash_hash != 0))
+        return fail("invalid slave firmware hash in saved state");
+
+    unsigned simm_mb = 0;
+    if (!wave_ram_bytes_to_simm_mb(wave_ram_bytes, simm_mb))
+        return fail("invalid sample memory size in saved state");
+
+    out.cpu_hz = cpu_hz;
+    out.dip = dip;
+    out.slave_dip = slave_dip;
+    out.a5000 = want_a5000;
+    out.has_slave = want_slave;
+    out.sample_ram_mb = simm_mb;
+    out.wave_ram_bytes = wave_ram_bytes;
+    out.master_flash_hash = master_flash_hash;
+    out.slave_flash_hash = slave_flash_hash;
+    return true;
+}
 
 bool Board::save_state(std::vector<uint8_t> &out)
 {
@@ -1838,44 +1923,25 @@ bool Board::load_state(const uint8_t *data, size_t size, std::string *err)
 {
     auto fail = [&](const std::string &why) { if (err) *err = why; return false; };
     if (!p_) return fail("board is not initialised");
-    if (!data || size < kBoardStateHeaderSize) return fail("saved state is too short");
-    if (std::memcmp(data, kBoardStateMagic, 8) != 0) return fail("not a saved A-Series board state");
 
     // Phase 1: validate header, integrity checksum, ABI, and machine configuration (zero allocations/mutations).
-    const uint32_t ver = get_le32(data + 8);
-    if (ver != kBoardStateVersion) return fail("unsupported board state version (" + std::to_string(ver) + ")");
-    const uint32_t cpu_hz = get_le32(data + 12);
-    const uint64_t payload_bytes = get_le64(data + 16);
-    const uint64_t payload_hash = get_le64(data + 24);
-    const uint64_t master_flash_hash = get_le64(data + 32);
-    const uint64_t slave_flash_hash = get_le64(data + 40);
-    const uint64_t wave_ram_bytes = get_le64(data + 48);
-    const uint8_t flags = data[56];
-    const uint8_t dip = data[57];
-    const uint8_t slave_dip = data[58];
-    const uint8_t swp_backend = data[59];
-    const uint32_t chip_ver = get_le32(data + 60);
+    StateInfo info;
+    if (!inspect_state_header(data, size, info, err, /*verify_payload=*/true)) return false;
 
-    if (payload_bytes != uint64_t(size - kBoardStateHeaderSize)) return fail("saved state length mismatch");
-    if (fnv1a_64(data + kBoardStateHeaderSize, size_t(payload_bytes)) != payload_hash) return fail("saved state checksum mismatch");
-    if ((flags & 0xFCu) != kAbiFlags) return fail("saved on an incompatible host ABI");
-    if (swp_backend != kSwpBackendSmu2000) return fail("saved with a different SWP30 core (" + std::to_string(swp_backend) + ")");
-    if (chip_ver != kChipStateVersion) return fail("unsupported chip state version (" + std::to_string(chip_ver) + ")");
-
+    const uint64_t payload_bytes = uint64_t(size - kBoardStateHeaderSize);
+    const uint32_t chip_ver = kChipStateVersion;
     Impl &cur = *p_;
-    if (cpu_hz != cur.opt.cpu_hz) return fail("saved with a different CPU clock");
-    const bool want_a5000 = (flags & 1u) != 0;
-    const bool want_slave = (flags & 2u) != 0;
-    if (want_a5000 != cur.opt.a5000 || want_slave != (cur.slave != nullptr))
+    if (info.cpu_hz != cur.opt.cpu_hz) return fail("saved with a different CPU clock");
+    if (info.a5000 != cur.opt.a5000 || info.has_slave != (cur.slave != nullptr))
         return fail("saved for a different machine model (A4000 vs A5000)");
-    if (dip != cur.opt.dip || (want_a5000 && slave_dip != cur.opt.slave_dip))
+    if (info.dip != cur.opt.dip || (info.a5000 && info.slave_dip != cur.opt.slave_dip))
         return fail("saved with different DIP switch settings");
-    if (master_flash_hash != cur.flash_hash)
+    if (info.master_flash_hash != cur.flash_hash)
         return fail("saved with a different master firmware");
     const uint64_t cur_slave_hash = cur.slave ? cur.slave->flash_hash : 0;
-    if (slave_flash_hash != cur_slave_hash)
+    if (info.slave_flash_hash != cur_slave_hash)
         return fail("saved with a different slave firmware");
-    if (wave_ram_bytes != uint64_t(cur.wave_ram.size()))
+    if (info.wave_ram_bytes != uint64_t(cur.wave_ram.size()))
         return fail("saved with a different sample memory size");
 
     // Phase 2: deserialize and validate into an isolated staged Impl (0-byte wave_ram; live *p_ untouched on error).
