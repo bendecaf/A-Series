@@ -34,7 +34,7 @@ add_library(swp30core STATIC ${SMU}/mame/sound/swp30.cpp ${SMU}/mame/sound/swp30
 target_include_directories(swp30core PUBLIC ${SMU} ${SMU}/compat PRIVATE ${SMU}/mame/sound)
 target_link_libraries(swp30core PUBLIC sh7043core)
 
-add_library(a4000board STATIC src/a4000.cpp src/aieb1.cpp src/rs7000lcd/sed1335.cpp src/rs7000lcd/png_writer.cpp src/fat_volume.cpp src/folder_disk.cpp src/sfs_volume.cpp src/made_disk.cpp)
+add_library(a4000board STATIC src/a4000.cpp src/board_state.cpp src/aieb1.cpp src/rs7000lcd/sed1335.cpp src/rs7000lcd/png_writer.cpp src/fat_volume.cpp src/folder_disk.cpp src/sfs_volume.cpp src/made_disk.cpp)
 target_link_libraries(a4000board PUBLIC sh7043core swp30core)
 target_include_directories(a4000board PUBLIC src)
 
@@ -101,6 +101,9 @@ find_program(NODE node)
 if(NODE)
   add_test(NAME vdisk COMMAND ${NODE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/vdisk_test.js)
 endif()
+add_executable(board_state_test tests/board_state_test.cpp)
+target_link_libraries(board_state_test PRIVATE a4000board)
+add_test(NAME board_state COMMAND board_state_test)
 
 # The plug-in (plugin/CMakeLists.txt, README_Technical.md "Play it in a DAW"; .github/workflows/plugins.yml builds every platform)
 if(ASERIES_PLUGIN)
