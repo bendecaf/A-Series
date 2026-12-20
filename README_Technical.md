@@ -76,6 +76,10 @@ Where the code comes from:
 |---|---|---|
 | `%APPDATA%\A-Series` | `~/Library/Application Support/A-Series` | `~/A-Series` |
 
+The settings EEPROM is saved about 2 seconds after the sampler changes it, whenever the host saves the project, and when the plug-in unloads
+(so a host crash loses at most the last 2 seconds), and only when a byte actually changed: an instance you did not touch never overwrites
+what another instance saved. The file is replaced atomically.
+
 ### The window
 
 The window is the front panel and nothing else: the panel fills it edge to edge, with no outline or background around it.
@@ -135,7 +139,7 @@ From the top:
 | **Floppy Manager** | Insert floppy image… from anywhere (also adds it to the file browser's RECENT); Eject; Clear library (empties RECENT; the files stay). |
 | **Options** | Write changes back into floppy image files (hard-disk images always keep them); fast boot; [fast loading](#fast-loading); [the output DACs](#the-output-dacs); [Multiple Audio Out](#multiple-audio-out). |
 | **Folders and disks** | The firmware folder (`0475mst1.pgm`, plus `0475slv1.pgm` for the A5000; decoded `.bin` images too); the library folder (the file browser's FILES; INTERNAL's backups go there); a folder as a SCSI hard disk and its id (2, 3, 5 or 6); the **New disk** size; "Apply folders and restart"; INTERNAL (where it is, Back up, New INTERNAL…). |
-| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.3". |
+| **Bottom** | **Reset Emulator**; **A-Series on GitHub** (`ASERIES_HOMEPAGE` in `plugin/CMakeLists.txt`); the format and version of this instance, e.g. "A-Series VST3 0.7.4". |
 
 **New disk size:**
 
@@ -509,7 +513,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build build
 ```
 
 **The plug-ins:** the "Plug-ins" GitHub workflow (`.github/workflows/plugins.yml`) builds all three platforms. Run it from the Actions
-tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.3` → `0.7.3`) is the
+tab, or push a tag `v*`: the zips are then attached to that tag's release, and the tag's number (`v0.7.4` → `0.7.4`) is the
 plug-in's version. Each zip is packed by `scripts/package_plugins.sh` with its README.txt, SOURCE.txt and licences from `plugin/dist/`.
 
 By hand (JUCE 7.0.12 and clap-juce-extensions are downloaded, or give `-DASERIES_JUCE_DIR=` / `-DASERIES_CLAP_EXT_DIR=`):
