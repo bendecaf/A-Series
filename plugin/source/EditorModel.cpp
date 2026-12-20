@@ -1,13 +1,17 @@
 #include "EditorModel.h"
 
+#include "NameFont.h"
+
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <regex>
 
 #include "PluginProcessor.h"
@@ -483,7 +487,7 @@ void EditorModel::read_all_job()
     {
         std::lock_guard<std::recursive_mutex> l(m);
         objects = objs;
-        samples.clear(); banks.clear(); programs.clear(); pparams.clear();
+        samples.clear(); banks.clear(); programs.clear(); pparams.clear(); bank_of.clear();
     }
     for (const auto& n : used) read_program(n);
     {
@@ -492,6 +496,12 @@ void EditorModel::read_all_job()
         if (prog.empty()) prog = used.empty() ? "001" : used[0];
     }
     load_program_objects(prog);
+    // which samples are members of a bank (the sampler links a bank, not a member on its own): every bank's member list
+    for (const auto& o : objs) {
+        if (o.type != 17) continue;
+        status("Reading bank " + juce::String(o.name) + "…", true);
+        try { read_bank_members(o.name); } catch (const Fail&) {}
+    }
     status("", false);
     changed();
 }
@@ -526,6 +536,7 @@ EditorModel::Sample& EditorModel::read_sample(const std::string& name, bool forc
     s.block.assign(d.begin() + 112, d.begin() + 336);
     s.wave = trim_name(dec(&d[64], 16));
     s.stereo = d[80] != 0;
+    if (s.stereo) s.wave_r = trim_name(dec(&d[80], 16));
     std::lock_guard<std::recursive_mutex> l(m);
     return samples[name] = std::move(s);
 }
@@ -541,6 +552,7 @@ EditorModel::Bank& EditorModel::read_bank(const std::string& name, bool force)
     Bank b;
     const int n = d[304];
     for (int k = 0; k < n && 312 + 20 * k + 16 <= int(d.size()); k++) b.members.push_back(trim_name(dec(&d[size_t(312 + 20 * k)], 16)));
+    { std::lock_guard<std::recursive_mutex> l(m); for (const auto& s : b.members) bank_of[s] = name; }
     b.block.assign(d.begin() + 64, d.begin() + 288);
     for (int i = 0; i < 3; i++) b.enable[i] = be(d, size_t(288 + 4 * i), 4);
     const auto members = b.members;
@@ -551,6 +563,24 @@ EditorModel::Bank& EditorModel::read_bank(const std::string& name, bool force)
     for (const auto& s : members) read_sample(s);
     std::lock_guard<std::recursive_mutex> l(m);
     return banks[name];
+}
+
+void EditorModel::read_bank_members(const std::string& name)
+{
+    const Bytes d = request_bulk("SB", name);
+    if (d.size() < 312) return;
+    const int n = d[304];
+    std::lock_guard<std::recursive_mutex> l(m);
+    for (int k = 0; k < n && 312 + 20 * k + 16 <= int(d.size()); k++) bank_of[trim_name(dec(&d[size_t(312 + 20 * k)], 16))] = name;
+}
+
+bool EditorModel::in_program(const std::string& prog_no, const std::string& name, int type)
+{
+    std::lock_guard<std::recursive_mutex> l(m);
+    auto it = programs.find(prog_no);
+    if (it == programs.end()) return false;
+    for (const auto& e : it->second.entries) if (e.name == name && e.type == type) return true;
+    return false;
 }
 
 void EditorModel::load_program_objects(const std::string& n)
@@ -622,6 +652,307 @@ std::vector<EditorModel::Zone> EditorModel::zones(const std::string& n)
         else one(e.name, "");
     }
     return out;
+}
+
+// ==================================================================================================== auto trim and loop
+namespace {
+struct LoopPlan { uint32_t start, end, lstart, lend; int mode; double bpm = 0; int beats = 0; };
+
+bool rising(const std::vector<int16_t>& x, size_t i) { return i > 0 && i < x.size() && x[i - 1] < 0 && x[i] >= 0; }
+
+// the rising zero crossing nearest to i within `range` words (i itself when there is none)
+size_t near_rising(const std::vector<int16_t>& x, size_t i, size_t range)
+{
+    for (size_t d = 0; d <= range; d++) {
+        if (i >= d && rising(x, i - d)) return i - d;
+        if (rising(x, i + d)) return i + d;
+    }
+    return i;
+}
+
+// how much two stretches of the wave are alike (normalised correlation, 1 = the same)
+double alike(const std::vector<int16_t>& x, size_t a, size_t b, size_t n)
+{
+    double ab = 0, aa = 0, bb = 0;
+    for (size_t k = 0; k < n && a + k < x.size() && b + k < x.size(); k++) {
+        const double u = x[a + k], v = x[b + k];
+        ab += u * v; aa += u * u; bb += v * v;
+    }
+    return aa > 0 && bb > 0 ? ab / std::sqrt(aa * bb) : 0;
+}
+
+// The beat of a drum loop, in words: the onsets (rises of the level in 2 ms steps) correlated with themselves, the strongest lag
+// between 60 and 200 BPM, weighted towards 120 BPM (a tempo taken for its half or double still gives a loop of whole bars),
+// then measured again over as many beats as the sound holds for the fraction of a word
+double beat_period(const std::vector<int16_t>& x, size_t s, size_t e, int rate)
+{
+    const size_t hop = std::max<size_t>(16, size_t(rate) / 500), nh = (e - s) / hop;
+    if (nh < 8) return 0;
+    std::vector<double> lv(nh), fl(nh, 0.0);
+    for (size_t k = 0; k < nh; k++) {
+        double q = 0;
+        for (size_t j = 0; j < hop; j++) { const double v = x[s + k * hop + j]; q += v * v; }
+        lv[k] = std::log(1.0 + std::sqrt(q / double(hop)));
+    }
+    double mean = 0;
+    for (size_t k = 1; k < nh; k++) { fl[k] = std::max(0.0, lv[k] - lv[k - 1]); mean += fl[k]; }
+    mean /= double(nh);
+    for (auto& v : fl) v -= mean;
+    const auto acf = [&](double lag) {                 // (a fractional lag between its two neighbours)
+        const size_t l0 = size_t(lag);
+        const double f = lag - double(l0);
+        double a = 0, b = 0;
+        for (size_t k = 0; k + l0 + 1 < nh; k++) { a += fl[k] * fl[k + l0]; b += fl[k] * fl[k + l0 + 1]; }
+        return (1 - f) * a + f * b;
+    };
+    const double h = double(hop), lo = double(rate) * 60 / 200 / h, hi = std::min(double(rate) * 60 / 60 / h, double(nh) / 2);
+    if (hi <= lo) return 0;
+    double best = lo, bestv = -1e300;
+    for (size_t L = size_t(lo); L <= size_t(hi); L++) {
+        const double bpm = double(rate) * 60 / (double(L) * h), w = std::exp(-0.5 * std::pow(std::log2(bpm / 120) / 0.6, 2));
+        const double v = acf(double(L)) * w;
+        if (v > bestv) { bestv = v; best = double(L); }
+    }
+    // over m beats: the peak near m times the lag, to a tenth of a step
+    const size_t m = std::max<size_t>(1, size_t(double(nh) * 0.75 / best));
+    double bl = best * double(m), bv = -1e300;
+    for (double L = best * double(m) - 2.0 * double(m); L <= best * double(m) + 2.0 * double(m); L += 0.1) {
+        if (L < 1 || L + 2 >= double(nh)) continue;
+        const double v = acf(L);
+        if (v > bv) { bv = v; bl = L; }
+    }
+    return bl / double(m) * h;
+}
+
+// The silence is found from the loudest word: the sound starts where it first reaches -40 dB of it and ends where it last reaches
+// -54 dB.  Loop points go to rising zero crossings, so that the jump from the loop end back to its start does not click.
+LoopPlan plan_trim_loop(const std::vector<int16_t>& x, int mode, uint32_t cur_lstart, uint32_t cur_lend, int cur_mode, int rate = 44100, int bpm = 0)
+{
+    const size_t n = x.size();
+    int peak = 0;
+    for (int16_t v : x) peak = std::max(peak, std::abs(int(v)));
+    if (peak < 64) throw Fail("the wave is silent");
+    const int t_on = std::max(1, int(peak * 0.01)), t_off = std::max(1, int(peak * 0.002));
+    size_t s = 0, e = n;
+    while (s < n && std::abs(int(x[s])) < t_on) s++;
+    while (e > s && std::abs(int(x[e - 1])) < t_off) e--;
+    // back to the zero crossing in front of the onset, on to the one after the tail
+    while (s > 0 && !(x[s] == 0 || (x[s - 1] < 0) != (x[s] < 0))) s--;
+    while (e < n && !(x[e - 1] == 0 || (x[e - 1] < 0) != (e < n && x[e] < 0))) e++;
+    LoopPlan p{uint32_t(s), uint32_t(e), uint32_t(s), uint32_t(e), cur_mode};
+    if (mode == EditorModel::TrimOnly) {
+        // a loop stays where it was, inside the new range
+        p.lstart = std::clamp<uint32_t>(cur_lstart, p.start, p.end);
+        p.lend = std::clamp<uint32_t>(cur_lend, p.lstart, p.end);
+        return p;
+    }
+    p.mode = 1;                                        // "-→0": the loop plays for as long as the note
+    if (mode == EditorModel::LoopWhole) {
+        const size_t ls = near_rising(x, s, 256), le = near_rising(x, e, 256);
+        p.lstart = uint32_t(std::max(ls, s));
+        p.lend = uint32_t(std::clamp(le, size_t(p.lstart) + 1, n));
+        p.start = p.lstart;
+        p.end = p.lend;
+        return p;
+    }
+    if (mode == EditorModel::LoopBars) {
+        // a beat: from the first hit, whole 4/4 bars (as many as the sound fills, rounded; beats when it is shorter than a bar) at
+        // the tempo found or given (a sound that ends on the bar line may fall short of it by an eighth of a beat), the loop end on
+        // the word most like the start within a quarter of a millisecond of the exact length, so that it keeps time with a host
+        const double P = bpm > 0 ? double(rate) * 60 / bpm : beat_period(x, s, e, rate);
+        if (P < 16) throw Fail("no tempo found in the sound: choose one");
+        long beats = 4 * std::lround(double(e - s) / (4 * P));
+        if (beats < 4) beats = std::lround(double(e - s) / P);
+        beats = std::max(1L, beats);
+        while (beats > 1 && double(s) + double(beats) * P > double(n) + P / 8) beats -= beats > 4 ? 4 : 1;
+        if (double(s) + double(beats) * P > double(n) + P / 8) throw Fail("the sound is shorter than a beat at this tempo");
+        const size_t le = std::min(n, size_t(std::llround(double(s) + double(beats) * P))), r = std::max<size_t>(1, size_t(rate) / 4000);
+        size_t q = std::min(le, n - 1);
+        double qc = 1e300;
+        const double ds = s > 0 ? double(x[s]) - x[s - 1] : 0;
+        for (size_t c = le > r ? le - r : 1; c <= le + r && c < n; c++) {
+            const double cost = std::abs(double(x[c]) - x[s]) + 0.5 * std::abs((double(x[c]) - x[c - 1]) - ds) + 0.01 * std::abs(double(c) - double(le));
+            if (cost < qc) { qc = cost; q = c; }
+        }
+        p.start = p.lstart = uint32_t(s);
+        p.end = p.lend = uint32_t(std::clamp(q, s + 1, n));
+        p.bpm = double(rate) * 60 / P;
+        p.beats = int(beats);
+        return p;
+    }
+    // a sustain loop: the period from the autocorrelation in the later part of the sound, a loop of whole periods there
+    const size_t len = e - s;
+    if (len < 2048) throw Fail("the sound is too short for a sustain loop");
+    const size_t c = s + len * 6 / 10, win = std::min<size_t>(2048, (e - c) / 2);
+    // the period: the strongest likeness after the first dip below zero (short lags are always alike), up to where it falls again
+    size_t best = 0;
+    double bestv = 0;
+    bool dipped = false;
+    for (size_t lag = 8; lag <= std::min<size_t>(4096, e - c - win); lag++) {
+        const double v = alike(x, c, c + lag, win);
+        if (!dipped) { dipped = v < 0; continue; }
+        if (v > bestv + 1e-9) { bestv = v; best = lag; }
+        if (best && v < bestv - 0.3) break;            // past the first strong peak
+    }
+    if (!best) throw Fail("no period found for a sustain loop");
+    size_t ls = near_rising(x, c, best);
+    const size_t room = e > ls ? e - ls : 0;
+    const size_t periods = std::max<size_t>(1, std::min<size_t>(room * 8 / 10, 16384) / best);
+    size_t le = ls + periods * best;
+    // the end where the sound after it is most like the sound after the start, on a rising zero crossing
+    size_t bestle = le;
+    double bv = -2;
+    for (size_t d = 0; d <= best / 4; d++)
+        for (int sg = -1; sg <= 1; sg += 2) {
+            const size_t q = sg < 0 ? (le >= d ? le - d : le) : le + d;
+            if (q <= ls + 16 || q + 64 >= e) continue;
+            const double v = alike(x, ls, q, std::min<size_t>(256, best));
+            if (v > bv) { bv = v; bestle = q; }
+        }
+    le = near_rising(x, bestle, best / 8 + 1);
+    p.lstart = uint32_t(ls);
+    p.lend = uint32_t(std::clamp(le, ls + 1, n));
+    p.end = std::max(p.end, p.lend);
+    return p;
+}
+}  // namespace
+
+std::vector<int16_t> EditorModel::read_wave(const std::string& wave)
+{
+    midi(cat({{0xF0, 0x43, 0x20, 0x7A}, enc("LM  " + model_ + "WD", 10), enc(wave, 16), {0xF7}}));
+    const auto is_wd = [&](const Bytes& m) {
+        return m.size() > 38 && m[1] == 0x43 && m[3] == 0x7A && dec(&m[14], 2) == "WD" && trim_name(dec(&m[16], 16)) == trim_name(wave);
+    };
+    std::vector<int16_t> out;
+    size_t total = 0;
+    int next = 0;
+    for (;;) {
+        // one message a block: the 26-byte header, the block number (4 nibbles), the data (nibbles); block 0 starts with the wave's
+        // 73-byte object header (its number of words at 20)
+        const Bytes m = wait_for(is_wd, 4000);
+        const size_t cnt = (size_t(m[4]) << 7) | m[5];
+        const size_t b0 = 6, b1 = std::min(m.size() >= 2 ? m.size() - 2 : 0, b0 + cnt);
+        if (b1 < b0 + 30) throw Fail("wave " + wave + ": a short block");
+        const int block = (m[b0 + 26] << 12) | (m[b0 + 27] << 8) | (m[b0 + 28] << 4) | m[b0 + 29];
+        if (block != next) throw Fail("wave " + wave + ": block " + std::to_string(block) + " out of order");
+        next++;
+        Bytes d;
+        d.reserve((b1 - b0 - 30) / 2);
+        for (size_t k = b0 + 30; k + 1 < b1; k += 2) d.push_back(uint8_t((m[k] << 4) | (m[k + 1] & 15)));
+        size_t off = 0;
+        if (block == 0) {
+            if (d.size() < 73) throw Fail("wave " + wave + ": a short header");
+            total = be(d, 20, 4);
+            out.reserve(total);
+            off = 73;
+        }
+        for (size_t k = off; k + 1 < d.size() && out.size() < total; k += 2) out.push_back(int16_t(uint16_t(d[k] << 8 | d[k + 1])));
+        if (out.size() >= total) break;
+        if (block % 8 == 0) status("Reading the wave " + juce::String(wave) + "… " + juce::String(int(100.0 * double(out.size()) / double(total))) + " %", true);
+    }
+    return out;
+}
+
+// a bulk dump to the sampler: F0 43 00 7A {count(2) body checksum}* F7, the first body the 26-byte header ("LM  0474PG" + name) and
+// the data as nibbles, each body under 4096 bytes, its checksum the XOR of its bytes.  Bulk Protect is off and the "MIDI Bulk was
+// received." box is confirmed while the editor is open (Processor::ed_mode).
+void EditorModel::send_bulk(const std::string& kind, const std::string& name, const Bytes& data)
+{
+    Bytes nib;
+    nib.reserve(data.size() * 2);
+    for (uint8_t b : data) { nib.push_back(uint8_t(b >> 4)); nib.push_back(uint8_t(b & 15)); }
+    Bytes msg = {0xF0, 0x43, 0x00, 0x7A};
+    const Bytes head = cat({enc("LM  " + model_ + kind, 10), enc(name, 16)});
+    size_t pos = 0;
+    bool first = true;
+    while (first || pos < nib.size()) {
+        Bytes body = first ? head : Bytes{};
+        const size_t take = std::min(nib.size() - pos, size_t(4000) - body.size());
+        body.insert(body.end(), nib.begin() + long(pos), nib.begin() + long(pos + take));
+        pos += take;
+        first = false;
+        uint8_t ck = 0;
+        for (uint8_t b : body) ck ^= b;
+        msg.push_back(uint8_t(body.size() >> 7));
+        msg.push_back(uint8_t(body.size() & 127));
+        msg.insert(msg.end(), body.begin(), body.end());
+        msg.push_back(uint8_t(ck & 127));
+    }
+    msg.push_back(0xF7);
+    midi(msg);
+    sleep_ms(1500);                                    // (the firmware stores it and shows its box, which is confirmed meanwhile)
+}
+
+std::string EditorModel::program_for(const std::string& sample)
+{
+    std::string no;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (int i = 1; i <= 128 && no.empty(); i++) {
+            auto it = programs.find(prog_name(i));
+            if (it == programs.end() || it->second.empty || it->second.entries.empty()) no = prog_name(i);
+        }
+    }
+    if (no.empty()) throw Fail("no empty program left for the loop");
+    status("Making program " + juce::String(no) + " for " + juce::String(sample) + "…", true);
+    midi(obj_link(no, 20, sample, 16, true));
+    sleep_ms(200);
+    // the name, which a parameter change cannot set: the program's own dump sent back with it
+    Bytes d = request_bulk("PG", no);
+    if (d.size() < 408) throw Fail("program " + no + ": a short dump");
+    const Bytes nm = enc(sample, 8);
+    std::copy(nm.begin(), nm.end(), d.begin() + 64);
+    send_bulk("PG", no, d);
+    read_program(no);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        prog = no;
+        sel = {sample, 0};
+    }
+    load_program_objects(no);
+    return no;
+}
+
+void EditorModel::auto_trim_loop(const Zone& z, int mode, int bpm) { job([this, z, mode, bpm] { Turbo t(proc); auto_trim_loop_job(z, mode, bpm); }); }
+
+void EditorModel::auto_trim_loop_job(const Zone& z, int mode, int bpm)
+{
+    if (!z.bank.empty()) throw Fail("A sample of a bank: edit the sample itself.");
+    const Sample s = read_sample(z.sample, true);
+    const auto param = [](int p2) -> const SampleParam& {
+        for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.sub < 0) return p;
+        throw Fail("no parameter " + std::to_string(p2));
+    };
+    const SampleParam &pmode = param(12), &pstart = param(13), &pend = param(15), &plstart = param(16), &plend = param(18);
+    status("Reading the wave " + juce::String(s.wave) + "…", true);
+    const std::vector<int16_t> x = read_wave(s.wave);
+    const int rate = std::max(1000, read_param(param(7), s.block));   // the sampling rate
+    const LoopPlan p = plan_trim_loop(x, mode, uint32_t(read_param(plstart, s.block)), uint32_t(read_param(plend, s.block)), read_param(pmode, s.block), rate, bpm);
+    // in this order every value is inside the range the firmware allows when it gets it (a value outside is ignored): no loop
+    // first, the end and the loop end out to the end of the wave, the starts, the loop end, the end, then the loop mode
+    const int total = int(x.size());
+    set_param_now(z, pmode, 0);
+    set_param_now(z, pend, total);
+    set_param_now(z, plend, total);
+    set_param_now(z, pstart, int(p.start));
+    set_param_now(z, plstart, int(p.lstart));
+    set_param_now(z, plend, int(p.lend));
+    set_param_now(z, pend, int(p.end));
+    set_param_now(z, pmode, p.mode);
+    const Sample& got = read_sample(z.sample, true);   // what the sampler took
+    const bool ok = read_param(pstart, got.block) == int(p.start) && read_param(pend, got.block) == int(p.end) &&
+                    read_param(plstart, got.block) == int(p.lstart) && read_param(plend, got.block) == int(p.lend);
+    const juce::String points = juce::String(z.sample) + ": start " + juce::String(read_param(pstart, got.block)) + ", end " + juce::String(read_param(pend, got.block)) +
+                                ", loop " + juce::String(read_param(plstart, got.block)) + "–" + juce::String(read_param(plend, got.block)) + " of " +
+                                juce::String(total) + " words" +
+                                (p.beats ? juce::String("; ") + (p.beats % 4 == 0 ? juce::String(p.beats / 4) + (p.beats == 4 ? " bar" : " bars")
+                                                                                  : juce::String(p.beats) + (p.beats == 1 ? " beat" : " beats")) +
+                                               " at " + juce::String(p.bpm, 2) + " BPM"
+                                         : juce::String());
+    if (!ok) { status("The sampler did not take all of it: " + points, false); changed(); return; }
+    const std::string no = program_for(z.sample);
+    status("Program " + juce::String(no) + " \"" + juce::String(trim_name(z.sample.substr(0, 8))) + "\" is ready to play. " + points, false);
+    changed();
 }
 
 // ==================================================================================================== edits
@@ -835,10 +1166,10 @@ void EditorModel::set_fx_type(const std::string& prog_no, int e, int type)   // 
     });
 }
 
-void EditorModel::link(const std::string& prog_no, const std::string& name, int type, bool on)
+void EditorModel::link(const std::string& prog_no, const std::string& name, int type, bool on, const std::string& done)
 {
     if (on) status("Adding " + juce::String(name) + "…", true);
-    job([this, prog_no, name, type, on] {
+    job([this, prog_no, name, type, on, done] {
         size_t before;
         { std::lock_guard<std::recursive_mutex> l(m); before = programs[prog_no].entries.size(); }
         midi(obj_link(prog_no, 20, name, type, on));
@@ -847,9 +1178,10 @@ void EditorModel::link(const std::string& prog_no, const std::string& name, int 
         load_program_objects(prog_no);
         size_t after;
         { std::lock_guard<std::recursive_mutex> l(m); after = programs[prog_no].entries.size(); }
-        if (on && after == before)
-            status("The sampler did not add " + juce::String(name) + " to this program. A sample that belongs to a bank goes in with its bank.", false);
-        else status("", false);
+        if (on && after == before) {
+            if (std::getenv("ASERIES_LOG")) std::fprintf(stderr, "A-Series: link %s (%d) into program %s: the program still has %zu entries\n", name.c_str(), type, prog_no.c_str(), after);
+            status("The sampler did not add " + juce::String(name) + " to this program. It may be in it already, or the program is full; a sample that belongs to a bank goes in with its bank.", false);
+        } else status(done, false);
         changed();
     });
 }
@@ -1018,6 +1350,241 @@ std::vector<std::string> EditorModel::import_job(const std::vector<juce::File>& 
     std::vector<std::string> names;
     for (const auto& it : items) names.push_back(it.name);
     return names;
+}
+
+// ==================================================================================================== loop remix
+namespace {
+// The slices of the region in another order (the first stays first, it carries the downbeat), about a quarter of them changed as the
+// variation says.  Each slice is faded in and out over 32 words so that the new joins do not click.
+std::vector<std::vector<int16_t>> remix(const std::vector<std::vector<int16_t>>& in, size_t r0, size_t r1, int variation, int slices, uint32_t seed)
+{
+    std::mt19937 rng(seed);
+    const size_t len = r1 - r0, sl = len / size_t(slices);
+    std::vector<int> order(static_cast<size_t>(slices));
+    for (int i = 0; i < slices; i++) order[size_t(i)] = i;
+    std::shuffle(order.begin() + 1, order.end(), rng);
+    std::vector<int> fx(size_t(slices), 0);
+    std::vector<int> pick(static_cast<size_t>(slices - 1));
+    for (int i = 0; i < slices - 1; i++) pick[size_t(i)] = i + 1;
+    std::shuffle(pick.begin(), pick.end(), rng);
+    for (int k = 0; k < std::max(1, slices / 4); k++) fx[size_t(pick[size_t(k)])] = 1;
+    std::vector<std::vector<int16_t>> out(in.size(), std::vector<int16_t>(sl * size_t(slices)));
+    for (size_t c = 0; c < in.size(); c++) {
+        const auto& x = in[c];
+        for (int i = 0; i < slices; i++) {
+            const size_t src = r0 + size_t(order[size_t(i)]) * sl, dst = size_t(i) * sl;
+            std::vector<int16_t> s(x.begin() + long(src), x.begin() + long(src + sl));
+            const bool f = fx[size_t(i)] != 0;
+            switch (variation) {
+            case 1:   // Normal2: a changed slice stutters (its first half twice)
+                if (f) for (size_t k = sl / 2; k < sl; k++) s[k] = s[k - sl / 2];
+                break;
+            case 2: case 3:   // Reverse1 / 2: changed slices backwards (Reverse2: every other slice as well)
+                if (f || (variation == 3 && i % 2 == 1)) std::reverse(s.begin(), s.end());
+                break;
+            case 4:   // Break: changed slices silent
+                if (f) std::fill(s.begin(), s.end(), int16_t(0));
+                break;
+            case 5:   // LoFi: changed slices at a quarter of the rate and 6 bits
+                if (f) for (size_t k = 0; k < sl; k++) s[k] = int16_t((s[k - k % 4] / 1024) * 1024);
+                break;
+            case 6:   // Pitch: changed slices an octave lower (the first half at half speed), and LoFi
+                if (f) { std::vector<int16_t> t(sl); for (size_t k = 0; k < sl; k++) t[k] = int16_t((s[(k / 2) - (k / 2) % 2] / 1024) * 1024); s = t; }
+                break;
+            case 7:   // Gate: changed slices cut off after their first half
+                if (f) std::fill(s.begin() + long(sl / 2), s.end(), int16_t(0));
+                break;
+            default:  // Normal1: only the new order
+                break;
+            }
+            const size_t fade = std::min<size_t>(32, sl / 4);
+            for (size_t k = 0; k < fade; k++) {
+                const double g = 0.5 - 0.5 * std::cos(3.141592653589793 * double(k) / double(fade));
+                s[k] = int16_t(s[k] * g);
+                s[sl - 1 - k] = int16_t(s[sl - 1 - k] * g);
+            }
+            std::copy(s.begin(), s.end(), out[c].begin() + long(dst));
+        }
+    }
+    return out;
+}
+}  // namespace
+
+void EditorModel::loop_remix(const Zone& z, int variation, int slices)
+{
+    job([this, z, variation, slices] { Turbo t(proc); loop_remix_job(z, variation, slices); status("", false); changed(); });
+}
+
+void EditorModel::loop_remix_job(const Zone& z, int variation, int slices)
+{
+    if (!z.bank.empty()) throw Fail("A sample of a bank: remix the sample itself.");
+    const Sample s = read_sample(z.sample, true);
+    const auto param = [](int p2) -> const SampleParam& {
+        for (const auto& p : ed::sample_params()) if (p.p2 == p2 && p.sub < 0) return p;
+        throw Fail("no parameter " + std::to_string(p2));
+    };
+    const int mode = read_param(param(12), s.block);
+    const int rate = read_param(param(7), s.block);
+    std::vector<std::vector<int16_t>> ch;
+    status("Reading the wave " + juce::String(s.wave) + "…", true);
+    ch.push_back(read_wave(s.wave));
+    if (s.stereo && !s.wave_r.empty()) { status("Reading the wave " + juce::String(s.wave_r) + "…", true); ch.push_back(read_wave(s.wave_r)); }
+    if (ch.size() == 2 && ch[1].size() != ch[0].size()) ch.resize(1);
+    const size_t n = ch[0].size();
+    // the loop when there is one, else the part which plays
+    const bool loops = mode == 1 || mode == 2;
+    size_t r0 = size_t(read_param(param(loops ? 16 : 13), s.block)), r1 = size_t(read_param(param(loops ? 18 : 15), s.block));
+    r1 = std::min(r1, n);
+    if (r1 <= r0 || r1 - r0 < size_t(slices) * 64) throw Fail("the loop is too short to remix (" + std::to_string(r1 > r0 ? r1 - r0 : 0) + " words)");
+    const uint32_t seed = uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto out = remix(ch, r0, r1, variation, slices, seed);
+    Audio a;
+    a.ch = out;
+    a.rate = rate > 0 ? rate : 44100;
+    a.loop = true;
+    a.loop0 = 0;
+    a.loop1 = uint32_t(out[0].size() - 1);
+    // a file named after the sample: the import names the new sample after it (8.3)
+    std::string base;
+    for (char c : z.sample) if (std::isalnum(uint8_t(c))) base += char(std::toupper(uint8_t(c)));
+    base = base.substr(0, 6);
+    if (base.empty()) base = "LOOP";
+    const juce::File f = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(base + "RX.WAV");
+    const Bytes wav = wav_bytes(a);
+    if (!f.replaceWithData(wav.data(), wav.size())) throw Fail("could not write " + f.getFullPathName().toStdString());
+    std::string prog_no;
+    { std::lock_guard<std::recursive_mutex> l(m); prog_no = prog; }
+    const auto names = import_job({f}, prog_no, z.orig);
+    f.deleteFile();
+    if (names.empty()) throw Fail("the remix did not come in");
+    // the remix where the original was: its keys, velocities and root; the original out of the program (it stays in memory)
+    const std::string& nn = names[0];
+    midi(cat({obj_select(nn, 16), obj_edit({2, 6, 0}, uint32_t(z.orig), 1), obj_edit({2, 6, 1}, uint32_t(z.orig), 1), obj_edit({2, 11}, uint32_t(z.raw.kl & 127), 1),
+              obj_edit({2, 10}, uint32_t(z.raw.kh), 1), obj_edit({2, 38}, uint32_t(z.raw.vl), 1), obj_edit({2, 37}, uint32_t(z.raw.vh), 1)}));
+    sleep_ms(60);
+    midi(obj_link(prog_no, 20, z.sample, 16, false));
+    sleep_ms(150);
+    read_program(prog_no);
+    read_sample(nn, true);
+    load_program_objects(prog_no);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        const auto& es = programs[prog_no].entries;
+        for (size_t i = 0; i < es.size(); i++)
+            if (lower(es[i].name) == lower(nn)) { sel = {nn, int(i)}; break; }
+    }
+    static const char* const kVar[] = {"Normal1", "Normal2", "Reverse1", "Reverse2", "Break", "LoFi", "Pitch", "Gate"};
+    status(juce::String(nn) + ": " + juce::String(kVar[std::clamp(variation, 0, 7)]) + " remix of " + juce::String(z.sample) + " in " + juce::String(slices) +
+               " slices; " + juce::String(z.sample) + " is still in memory",
+           false);
+}
+
+std::string EditorModel::run_keys(const std::vector<std::string>& steps, int timeout_ms)
+{
+    proc.ed_keys(steps);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::string fail;
+    int st;
+    while ((st = proc.ed_keys_state(fail)) == 0) {
+        if (quit_) throw Fail("closed");
+        if (std::chrono::steady_clock::now() > end) return "time";
+        sleep_ms(20);
+    }
+    return st < 0 ? (fail.empty() ? "?" : fail) : "";
+}
+
+void EditorModel::rename_sample(const std::string& from, const std::string& to)
+{
+    job([this, from, to] { Turbo t(proc); rename_sample_job(from, to); changed(); });
+}
+
+void EditorModel::rename_sample_job(const std::string& from, const std::string& to_in)
+{
+    const std::string to = trim_name(to_in);
+    if (to == from) return;
+    if (!namefont::typeable(to))
+        throw Fail("A sample name has 1 to 16 characters: letters, digits, spaces and punctuation (no backslash).");
+    if (!namefont::typeable(from)) throw Fail(from + ": the sampler's Rename dialog cannot show this name");
+    // PLAY-SmpSel lists the samples and sample banks in ASCII order: knob 2 from the top of the list down to the sample
+    std::vector<std::string> list;
+    auto pad = [](std::string s) { s.resize(16, ' '); return s; };
+    bool found = false;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (const auto& o : objects) {
+            if (o.type != 16 && o.type != 17) continue;
+            if (o.name == to) throw Fail("There is already a sample or sample bank named " + to + ".");
+            if (o.type == 16 && o.name == from) found = true;
+            list.push_back(pad(o.name));
+        }
+    }
+    if (!found) throw Fail("no sample " + from + " in the sampler's memory");
+    std::sort(list.begin(), list.end());
+    const int idx = int(std::find(list.begin(), list.end(), pad(from)) - list.begin());
+    status("Renaming the sample " + juce::String(from) + " to " + juce::String(to) + "…", true);
+    // the dialog must show the sample before anything is typed, and the new name before OK; otherwise it is cancelled
+    std::vector<std::string> steps = {"PLAY", "W400", "T:SmpSel:F2", "W400", "E1:-300", "W400"};
+    namefont::turns(steps, 1, idx);
+    for (const char* st : {"W600", "E4:8", "W500", "KNOB5"}) steps.push_back(st);
+    steps.push_back("C:Name=" + namefont::hex(from) + ":W100:3000");
+    for (auto& st : namefont::type_name(from, to)) steps.push_back(std::move(st));
+    steps.push_back("C:Name=" + namefont::hex(to) + ":KNOB5:3000");
+    for (const char* st : {"W1000", "PLAY", "W400"}) steps.push_back(st);
+    const std::string fail = run_keys(steps, 60000);
+    if (!fail.empty()) {
+        run_keys({"C:RenameDlg:KNOB4:800", "W500", "PLAY", "W300"}, 10000);   // (CANCEL, if the dialog is open)
+        if (fail == "Name=" + namefont::hex(from)) throw Fail("the sampler's Rename dialog did not show " + from + ": nothing renamed");
+        if (fail == "Name=" + namefont::hex(to)) throw Fail("the new name did not come out as typed: nothing renamed");
+        throw Fail(fail == "time" ? "the sampler's Rename dialog did not finish" : "the sampler's " + fail + " page did not come up");
+    }
+    // the object list says whether it took
+    const Bytes ol = request_bulk("OL", "Object List");
+    bool has_to = false, has_from = false;
+    for (size_t k = 0; k + 17 <= ol.size(); k += 17) {
+        if (ol[k] != 16) continue;
+        const std::string n = trim_name(dec(&ol[k + 1], 16));
+        has_to = has_to || n == to;
+        has_from = has_from || n == from;
+    }
+    if (!has_to || has_from) throw Fail("the sampler did not rename " + from);
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        for (auto& o : objects) if (o.type == 16 && o.name == from) o.name = to;
+        auto it = samples.find(from);
+        if (it != samples.end()) { Sample sm = std::move(it->second); samples.erase(it); samples[to] = std::move(sm); }
+        for (auto& pr : programs) for (auto& e : pr.second.entries) if (e.type == 16 && e.name == from) e.name = to;
+        for (auto& b : banks) for (auto& mm : b.second.members) if (mm == from) mm = to;
+        if (sel.sample == from) sel.sample = to;
+    }
+    status("The sample " + juce::String(from) + " is now " + juce::String(to) + ".", false);
+}
+
+void EditorModel::rename_program(const std::string& prog_no, const std::string& to)
+{
+    job([this, prog_no, to] { rename_program_job(prog_no, to); changed(); });
+}
+
+void EditorModel::rename_program_job(const std::string& prog_no, const std::string& to_in)
+{
+    const std::string to = trim_name(to_in);
+    if (!namefont::typeable(to, 8))
+        throw Fail("A program name has 1 to 8 characters: letters, digits, spaces and punctuation (no backslash).");
+    status("Renaming program " + juce::String(prog_no) + " to " + juce::String(to) + "…", true);
+    // the name, which a parameter change cannot set: the program's own dump sent back with it
+    Bytes d = request_bulk("PG", prog_no);
+    if (d.size() < 408) throw Fail("program " + prog_no + ": a short dump");
+    const Bytes nm = enc(to, 8);
+    std::copy(nm.begin(), nm.end(), d.begin() + 64);
+    send_bulk("PG", prog_no, d);
+    read_program(prog_no);
+    std::string now;
+    {
+        std::lock_guard<std::recursive_mutex> l(m);
+        auto it = programs.find(prog_no);
+        if (it != programs.end()) now = it->second.name;
+    }
+    if (now != to) throw Fail("program " + prog_no + " did not take the name (is the sampler's Bulk Protect on?)");
+    status("Program " + juce::String(prog_no) + " is now " + juce::String(to) + ".", false);
 }
 
 }  // namespace aseries

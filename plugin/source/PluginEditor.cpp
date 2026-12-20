@@ -43,7 +43,7 @@ LookRow::LookRow(Processor& p, bool f) : proc(p), fb(f)
     inv.setTooltip("Light dots on the dark colour");
     inv.onClick = [this] { apply(); };
     reset.setTooltip("Back to the default contrast, colour and polarity");
-    reset.onClick = [this] { proc.set_look(fb, fb ? look::Look{50, 100, true} : look::Look{50, 0, false}); refresh(); };
+    reset.onClick = [this] { proc.set_look(fb, fb ? look::Look{50, 100, true} : look::Look{50, 0, false}); proc.remember_look(); refresh(); };
     addAndMakeVisible(inv);
     addAndMakeVisible(reset);
     refresh();
@@ -61,6 +61,7 @@ void LookRow::refresh()
 void LookRow::apply()
 {
     proc.set_look(fb, {int(contrast.getValue()), int(hue.getValue()), inv.getToggleState()});
+    proc.remember_look();
     repaint();
 }
 

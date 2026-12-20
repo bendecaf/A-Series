@@ -67,7 +67,7 @@ public:
     // ---- what the editor knows of the sampler's memory (lock `m` to read) ----
     struct Entry { std::string name; int type = 16; std::vector<uint8_t> ee; };   // ee: the 56-byte easy edit block
     struct Program { std::string name; std::vector<Entry> entries; bool empty = false; };
-    struct Sample { std::vector<uint8_t> block; std::string wave; bool stereo = false; };   // block: 224 bytes
+    struct Sample { std::vector<uint8_t> block; std::string wave, wave_r; bool stereo = false; };   // block: 224 bytes; wave_r: the R wave
     struct Bank { std::vector<uint8_t> block; uint32_t enable[3] = {}; std::vector<std::string> members; };
     struct ProgParams { std::map<std::string, int> v; std::vector<std::vector<int>> fx; std::vector<std::vector<bool>> fx_have; };
     struct Object { int type; std::string name; };
@@ -103,9 +103,26 @@ public:
     void set_prog_param(const std::string& prog_no, std::vector<int> P, int value, int size);
     void set_fx_param(const std::string& prog_no, int e, int k, int value);
     void set_fx_type(const std::string& prog_no, int e, int type);
-    void link(const std::string& prog_no, const std::string& name, int type, bool on);
+    // done: what the status line shows when it worked (otherwise it goes blank)
+    void link(const std::string& prog_no, const std::string& name, int type, bool on, const std::string& done = "");
+    std::map<std::string, std::string> bank_of;        // a sample that is a member of a bank -> its bank (the sampler only links the bank)
+    std::string bank_of_sample(const std::string& sample) { std::lock_guard<std::recursive_mutex> l(m); auto it = bank_of.find(sample); return it == bank_of.end() ? std::string() : it->second; }
+    bool in_program(const std::string& prog_no, const std::string& name, int type);
     void import_files(std::vector<juce::File> files, const std::string& prog_no, int key);
     bool reading_params(const std::string& prog_no) const { return reading_pp_ == prog_no; }
+    // reads the zone's wave from the sampler and sets its start, end and loop: 0 trims the silence, 1 also loops the whole of what is
+    // left (phrases), 2 also finds a sustain loop (tones), 3 loops whole 4/4 bars from the first hit (beats) at `bpm` (0: the tempo
+    // found in the sound); then puts the sample into a new program named after it, ready to play
+    enum AutoMode { TrimOnly = 0, LoopWhole = 1, SustainLoop = 2, LoopBars = 3 };
+    void auto_trim_loop(const Zone& z, int mode, int bpm = 0);
+    // the loop (or the whole sample without one) cut into `slices` and put together again in another order, some slices changed as
+    // `variation` says (as the sampler's LoopRmx page: 0 Normal1, 1 Normal2, 2 Reverse1, 3 Reverse2, 4 Break, 5 LoFi, 6 Pitch, 7 Gate);
+    // the result comes in as a new looped sample which takes the place of the original in the program (the original stays in memory)
+    void loop_remix(const Zone& z, int variation, int slices);
+    // a sample renamed (up to 16 characters) through the firmware's own Rename dialog, which keeps it where programs and banks use it;
+    // a program renamed (up to 8) by its dump sent back with the new name
+    void rename_sample(const std::string& from, const std::string& to);
+    void rename_program(const std::string& prog_no, const std::string& to);
 
     std::function<void()> on_change;                   // message thread: render again
     std::function<void(const juce::String&, bool)> on_status;   // message thread: text, busy
@@ -129,6 +146,7 @@ private:
     void read_program(const std::string& n);
     Sample& read_sample(const std::string& name, bool force = false);
     Bank& read_bank(const std::string& name, bool force = false);
+    void read_bank_members(const std::string& name);    // the members only (fills bank_of), not the samples' own dumps
     void load_program_objects(const std::string& n);
     std::map<std::string, int> request_params(const std::string& prog_no, const std::vector<std::pair<std::vector<int>, bool>>& list);
     std::vector<int> read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have);
@@ -136,6 +154,14 @@ private:
     void set_param_now(const Zone& z, const SampleParam& p, int v);
     void set_easy_now(const std::string& prog_no, int idx, const EasyParam& e, int v);
     std::vector<std::string> import_job(const std::vector<juce::File>& files, const std::string& prog_no, int key);
+    std::vector<int16_t> read_wave(const std::string& wave);   // the wave dump (WD): the 16-bit words of a wave
+    void send_bulk(const std::string& kind, const std::string& name, const Bytes& data);   // a bulk dump to the sampler (Bulk Protect off)
+    std::string program_for(const std::string& sample);   // a new program (the first empty one) named after the sample, with only it
+    void auto_trim_loop_job(const Zone& z, int mode, int bpm);
+    void loop_remix_job(const Zone& z, int variation, int slices);
+    std::string run_keys(const std::vector<std::string>& steps, int timeout_ms);   // a key script to its end: "" or what failed
+    void rename_sample_job(const std::string& from, const std::string& to);
+    void rename_program_job(const std::string& prog_no, const std::string& to);
 
     Processor& proc;
     std::string model_ = "0474";

@@ -138,9 +138,11 @@ public:
             addAndMakeVisible(toggle_);
         } else if (max - min > 100000) {                // a number to type
             kind_ = Number;
-            number_.setText(value ? juce::String(*value) : juce::String(), false);
-            number_.setInputRestrictions(10, "-0123456789");
+            number_.setColour(juce::TextEditor::textColourId, INK);     // before the text: text keeps the colour it was put in with
+            number_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
             number_.setFont(body(14));
+            number_.setInputRestrictions(10, "-0123456789");
+            number_.setText(value ? juce::String(*value) : juce::String(), false);
             auto commit = [this] {
                 const int v = juce::jlimit(min_, max_, number_.getText().getIntValue());
                 number_.setText(juce::String(v), false);
@@ -217,6 +219,96 @@ private:
     juce::TextEditor number_;
 };
 
+// a full-width line of the Wave tab: a choice and a button which runs a tool on the selected sample (auto trim / loop, loop remix)
+class ToolRow : public juce::Component {
+public:
+    std::function<void(int, int)> on_run;             // (choice, second choice)
+    ToolRow(const juce::String& label, const juce::StringArray& choices, int& keep, const juce::StringArray& choices2, int& keep2, const juce::String& button)
+        : label_(label), keep_(keep), keep2_(keep2)
+    {
+        for (int i = 0; i < choices.size(); i++) box_.addItem(choices[i], i + 1);
+        box_.setSelectedId(keep + 1, juce::dontSendNotification);
+        box_.onChange = [this] { keep_ = box_.getSelectedId() - 1; };
+        addAndMakeVisible(box_);
+        if (!choices2.isEmpty()) {
+            for (int i = 0; i < choices2.size(); i++) box2_.addItem(choices2[i], i + 1);
+            box2_.setSelectedId(keep2 + 1, juce::dontSendNotification);
+            box2_.onChange = [this] { keep2_ = box2_.getSelectedId() - 1; };
+            addAndMakeVisible(box2_);
+        }
+        run_.setButtonText(button);
+        run_.onClick = [this] { if (on_run) on_run(keep_, keep2_); };
+        addAndMakeVisible(run_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        run_.setBounds(r.removeFromRight(220));
+        r.removeFromRight(12);
+        if (box2_.getNumItems() > 0) { box2_.setBounds(r.removeFromRight(130)); r.removeFromRight(8); }
+        box_.setBounds(r);
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    int& keep_;
+    int& keep2_;
+    juce::ComboBox box_, box2_;
+    juce::TextButton run_;
+};
+
+// a full-width line in the grid: a name to type and a button that renames (the sample's or the program's)
+class NameRow : public juce::Component {
+public:
+    std::function<void(const juce::String&)> on_run;
+    NameRow(const juce::String& label, const juce::String& name, int max_len, const juce::String& button) : label_(label)
+    {
+        // what the sampler's Rename dialog can show: printable ASCII but the backslash
+        name_.setInputRestrictions(max_len, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+        name_.setFont(body(15));
+        name_.setColour(juce::TextEditor::textColourId, INK);
+        name_.setColour(juce::TextEditor::backgroundColourId, juce::Colours::white);
+        name_.setText(name, false);
+        name_.onReturnKey = [this] { run_.triggerClick(); };
+        addAndMakeVisible(name_);
+        run_.setButtonText(button);
+        run_.onClick = [this] { if (on_run) on_run(name_.getText()); };
+        addAndMakeVisible(run_);
+        getProperties().set("full", true);
+        getProperties().set("h", 62);
+    }
+    void resized() override
+    {
+        auto r = getLocalBounds().withTrimmedTop(26).withHeight(30);
+        run_.setBounds(r.removeFromRight(220));
+        r.removeFromRight(12);
+        name_.setBounds(r.removeFromLeft(std::min(r.getWidth(), 320)));
+    }
+    void paint(juce::Graphics& g) override
+    {
+        g.setColour(RULE);
+        g.fillRect(0, getHeight() - 1, getWidth(), 1);
+        g.setFont(body(13));
+        g.setColour(INK);
+        g.drawText(label_, 0, 4, getWidth(), 20, juce::Justification::centredLeft, true);
+    }
+
+private:
+    juce::String label_;
+    juce::TextEditor name_;
+    juce::TextButton run_;
+};
+
 // a full-width line in the grid: a note, an "empty" message, an effect's head
 class TextRow : public juce::Component {
 public:
@@ -275,6 +367,7 @@ struct EditorView::Impl {
         Impl& m;
         int type;
         std::vector<std::pair<juce::String, juce::String>> items;   // name, note
+        std::set<juce::String> member;                               // (samples) the ones that belong to a bank: the bank goes into a program, not they
         int hover = -1, press = -1, anchor = -1;
         std::set<int> sel;                                           // the selected rows (click; ctrl / cmd-click adds; shift-click a range)
         bool dragging = false;
@@ -296,7 +389,7 @@ struct EditorView::Impl {
                 else if (i == hover) { g.setColour(juce::Colours::white); g.fillRect(r); }
                 g.setColour(RULE);
                 g.fillRect(r.getX(), r.getBottom() - 1, r.getWidth(), 1);
-                g.setColour(INK);
+                g.setColour(member.count(items[size_t(i)].first) ? MUTE : INK);
                 g.setFont(body(14));
                 g.drawText(items[size_t(i)].first, r.reduced(8, 0), juce::Justification::centredLeft, true);
                 g.setColour(MUTE);
@@ -552,7 +645,15 @@ struct EditorView::Impl {
             const int type = s.upToFirstOccurrenceOf(":", false, false).getIntValue();
             juce::StringArray names;
             names.addLines(s.fromFirstOccurrenceOf(":", false, false));                // (one name per line: the selected ones)
-            for (const auto& n : names) if (n.isNotEmpty()) m.model.link(m.model.prog, n.toStdString(), type, true);
+            std::set<std::string> banks_done;                                           // a sample that belongs to a bank goes in as its bank (once)
+            for (const auto& n : names) {
+                if (n.isEmpty()) continue;
+                const std::string b = type == 16 ? m.model.bank_of_sample(n.toStdString()) : std::string();
+                if (b.empty()) { m.model.link(m.model.prog, n.toStdString(), type, true); continue; }
+                if (!banks_done.insert(b).second) continue;
+                if (m.model.in_program(m.model.prog, b, 17)) { m.set_status("Bank " + juce::String(b) + " (with " + n + ") is in this program already.", false); continue; }
+                m.model.link(m.model.prog, b, 17, true, "Added bank " + b + ": " + n.toStdString() + " belongs to it, and the sampler links the bank.");
+            }
         }
         static bool audio_file(const juce::String& f)
         {
@@ -739,6 +840,7 @@ struct EditorView::Impl {
         auto fill = [&](LibList& list, int type) {
             std::set<std::string> names;
             for (const auto& o : model.objects) if (o.type == type) names.insert(o.name);
+            list.member.clear();
             std::set<juce::String> kept;                                                // (the selection stays on the same names)
             for (int i : list.sel) if (i < int(list.items.size())) kept.insert(list.items[size_t(i)].first);
             list.items.clear();
@@ -747,6 +849,7 @@ struct EditorView::Impl {
             for (const auto& n : names) {
                 juce::String note;
                 if (type == 17) { auto it = model.banks.find(n); if (it != model.banks.end()) note = juce::String(int(it->second.members.size())) + " samples"; }
+                if (type == 16) if (const auto b = model.bank_of_sample(n); !b.empty()) { note = "in " + juce::String(b); list.member.insert(juce::String(n)); }
                 list.items.push_back({n, note});
                 if (kept.count(juce::String(n))) list.sel.insert(int(list.items.size()) - 1);
             }
@@ -823,6 +926,28 @@ struct EditorView::Impl {
         if (sit == model.samples.end()) return;
         const EditorModel::Bank* b = nullptr;
         if (!z.bank.empty()) { auto bit = model.banks.find(z.bank); if (bit != model.banks.end()) b = &bit->second; }
+        if (tab == "Mapping") {
+            auto nm = std::make_unique<NameRow>("Sample name (up to 16 characters); programs and banks that use the sample keep it",
+                                                juce::String(z.sample), 16, "Rename sample");
+            nm->on_run = [this, from = z.sample](const juce::String& t) { model.rename_sample(from, t.toStdString()); };
+            add_row(std::move(nm));
+        }
+        if (tab == "Wave" && z.bank.empty()) {
+            static int trim_mode = 3, tempo = 0, remix_var = 0, remix_slices = 0;
+            juce::StringArray tempos{"Tempo: find it"};
+            for (int b = 60; b <= 200; b++) tempos.add(juce::String(b) + " BPM");
+            auto trim = std::make_unique<ToolRow>("Auto trim & loop: reads the wave from the sampler, trims the silence and sets the loop (the tempo is for bars)",
+                                                  juce::StringArray{"Trim the silence only", "Trim and loop the whole (phrases)", "Trim and find a sustain loop (tones)",
+                                                                    "Trim and loop whole bars (beats)"},
+                                                  trim_mode, tempos, tempo, "Auto trim & loop");
+            trim->on_run = [this, z](int mode, int t) { model.auto_trim_loop(z, mode, t > 0 ? 59 + t : 0); };
+            add_row(std::move(trim));
+            auto rmx = std::make_unique<ToolRow>("Loop remix: the loop cut into slices in a new order, some of them changed, as a new sample in place of this one",
+                                                 juce::StringArray{"Normal1", "Normal2", "Reverse1", "Reverse2", "Break", "LoFi", "Pitch", "Gate"}, remix_var,
+                                                 juce::StringArray{"8 slices", "16 slices"}, remix_slices, "Remix to a new sample");
+            rmx->on_run = [this, z](int var, int sl) { model.loop_remix(z, var, sl == 1 ? 16 : 8); };
+            add_row(std::move(rmx));
+        }
         for (const auto& p : ed::sample_params()) {
             if (tab != p.group) continue;
             const bool from_bank = b && model.bank_enabled(b, p.p2);
@@ -874,6 +999,11 @@ struct EditorView::Impl {
                 }
             }
             return;
+        }
+        if (tab == "Program") {
+            auto nm = std::make_unique<NameRow>("Program name (up to 8 characters)", juce::String(pit->second.name), 8, "Rename program");
+            nm->on_run = [this, pn](const juce::String& t) { model.rename_program(pn, t.toStdString()); };
+            add_row(std::move(nm));
         }
         if (tab == "MIDI") {
             auto n = std::make_unique<TextRow>("Per MIDI channel: whether the program resets controllers, and whether note-ons toggle notes on and off.", false);
@@ -971,7 +1101,8 @@ struct EditorView::Impl {
             if (full) {
                 end_row();
                 if (c->getProperties()["fxbox"]) py += py ? 24 : 0;
-                const int h = dynamic_cast<FxHead*>(c.get()) ? 46 : dynamic_cast<TextRow*>(c.get()) && static_cast<TextRow*>(c.get())->empty_ ? 120 : 26;
+                const int h = c->getProperties().contains("h") ? int(c->getProperties()["h"])
+                            : dynamic_cast<FxHead*>(c.get()) ? 46 : dynamic_cast<TextRow*>(c.get()) && static_cast<TextRow*>(c.get())->empty_ ? 120 : 26;
                 c->setBounds(0, py, mw, h);
                 py += h + 4;
                 continue;

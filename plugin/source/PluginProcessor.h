@@ -183,6 +183,7 @@ public:
     look::Look lcd_look() const { return {lcd_contrast.load(), lcd_hue.load(), lcd_inv.load()}; }
     look::Look fb_look() const { return {fb_contrast.load(), fb_hue.load(), fb_inv.load()}; }
     void set_look(bool fb, look::Look l);
+    void remember_look();                              // the current look into the settings file: the start of new instances
     std::atomic<int> ed_x{-1}, ed_y{-1}, ed_w{1200}, ed_h{760}, ed_size{100};
     std::atomic<int> set_size{0};                      // Settings' window: its Size in % (0: as the panel, the first time)
 
