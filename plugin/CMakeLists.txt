@@ -199,16 +199,24 @@ if(ASERIES_PLUGIN_TESTS)
     ${ASERIES_JUCE_MODS}
     ${ASERIES_JUCE_MODS}/juce_audio_processors/format_types/VST3_SDK)
   target_link_libraries(aseries_plugin_audio_in_test PRIVATE ASeries)
+
+  add_executable(aseries_panel_input_test tests/panel_input_test.cpp)
+  target_compile_features(aseries_panel_input_test PRIVATE cxx_std_20)
+  target_include_directories(aseries_panel_input_test PRIVATE source ../src ${ASERIES_JUCE_MODS})
+  target_link_libraries(aseries_panel_input_test PRIVATE ASeries)
+
   if(MINGW)
-    target_compile_options(aseries_plugin_audio_in_test PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
-    target_link_options(aseries_plugin_audio_in_test PRIVATE -static -static-libgcc -static-libstdc++)
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-      target_link_options(aseries_plugin_audio_in_test PRIVATE
-        -Wl,-u,__wrap____w64_mingwthr_add_key_dtor
-        -Wl,-u,__wrap____w64_mingwthr_remove_key_dtor
-        -Wl,--wrap=___w64_mingwthr_add_key_dtor
-        -Wl,--wrap=___w64_mingwthr_remove_key_dtor)
-    endif()
+    foreach(t aseries_plugin_audio_in_test aseries_panel_input_test)
+      target_compile_options(${t} PRIVATE "SHELL:-include cstring" "SHELL:-include cstdlib")
+      target_link_options(${t} PRIVATE -static -static-libgcc -static-libstdc++)
+      if(CMAKE_SIZEOF_VOID_P EQUAL 8)
+        target_link_options(${t} PRIVATE
+          -Wl,-u,__wrap____w64_mingwthr_add_key_dtor
+          -Wl,-u,__wrap____w64_mingwthr_remove_key_dtor
+          -Wl,--wrap=___w64_mingwthr_add_key_dtor
+          -Wl,--wrap=___w64_mingwthr_remove_key_dtor)
+      endif()
+    endforeach()
   endif()
   if(ASERIES_CLAP)
     add_dependencies(aseries_plugin_audio_in_test ASeries_VST3 ASeries_CLAP)
@@ -217,4 +225,5 @@ if(ASERIES_PLUGIN_TESTS)
     add_dependencies(aseries_plugin_audio_in_test ASeries_VST3)
     add_test(NAME plugin_audio_in COMMAND aseries_plugin_audio_in_test $<TARGET_FILE:ASeries_VST3>)
   endif()
+  add_test(NAME panel_input COMMAND aseries_panel_input_test)
 endif()
