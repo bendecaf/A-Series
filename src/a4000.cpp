@@ -123,6 +123,8 @@ bool write_atomic_file(const std::string &path, const uint8_t *data, size_t size
 #if defined(_WIN32)
     std::wstring wpath;
     if (!path_to_wide(path, wpath)) return false;
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
     const std::wstring wtmp = wpath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"."
         + std::to_wstring(dso_tag) + L"." + std::to_wstring(seq);
     FILE *f = _wfopen(wtmp.c_str(), L"wb");
@@ -138,13 +140,13 @@ bool write_atomic_file(const std::string &path, const uint8_t *data, size_t size
         return false;
     }
     bool moved = false;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
         if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             moved = true;
             break;
         }
         const DWORD err = GetLastError();
-        if (attempt == 3 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
+        if (attempt == 7 || (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION)) break;
         Sleep(DWORD(5 * (attempt + 1) + (seq & 7u)));
     }
     if (!moved) {
