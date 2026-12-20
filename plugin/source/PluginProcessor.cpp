@@ -1107,8 +1107,12 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         return nullptr;
     };
     float* out_ch[kDacChannels] = {};
-    for (int c = 0; c < kDacChannels; ++c)
-        out_ch[c] = c < 2 ? (c < nch ? buffer.getWritePointer(c) : nullptr) : aux_dst(c - 2);
+    // Bind write pointers AFTER buffer.clear() so JUCE's AudioBuffer::isClear flag is reset before writing audio
+    // (otherwise getMagnitude() returns 0 and VST3 hosts can treat the output bus as kSilent).
+    auto bind_out_ch = [&] {
+        for (int c = 0; c < kDacChannels; ++c)
+            out_ch[c] = c < 2 ? (c < nch ? buffer.getWritePointer(c) : nullptr) : aux_dst(c - 2);
+    };
 
     auto stash_midi = [&] {
         for (const auto m : midi) {
@@ -1135,6 +1139,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         if (!lock.owns_lock() && status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
         buffer.clear();
         midi.clear();
+        bind_out_ch();
         fader_.write_silent_block(out_ch, n, hr);
         rt_audio_quiet_.store(fader_.is_quiet_for_pause(hr), std::memory_order_release);
         return;
@@ -1146,6 +1151,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         if (status_.load(std::memory_order_relaxed) == Status::Running) stash_midi();
         buffer.clear();
         midi.clear();
+        bind_out_ch();
         fader_.write_silent_block(out_ch, n, hr);
         rt_audio_quiet_.store(true, std::memory_order_release);
         return;
@@ -1192,6 +1198,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&
         }
     } else if (e.adc.rate() > 0) e.adc.reset();         // (off: starts clean when it is routed again)
     buffer.clear();
+    bind_out_ch();
     // MIDI IN: drain any events buffered while eng_m_ was contended, then this block's events in sample order
     std::vector<std::pair<int, std::string>>& events = e.events;
     events.clear();

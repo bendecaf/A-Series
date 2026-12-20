@@ -434,6 +434,7 @@ void test_missing_dir_corrupt_and_need_firmware(const juce::File& fw_dir, const 
             buf.clear();
             juce::MidiBuffer midi;
             p.processBlock(buf, midi);
+            check(!buf.hasBeenCleared(), "active processBlock clears JUCE AudioBuffer::isClear flag (prevents getMagnitude()==0 / VST3 kSilent)");
             bool all_finite = true;
             for (int c = 0; c < 2; ++c)
                 for (int i = 0; i < 256; ++i)
