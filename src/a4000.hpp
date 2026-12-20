@@ -4,6 +4,7 @@
 // Nothing of Yamaha's is in this repository: the firmware file is given at run time and stays on the user's disk.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -21,6 +22,8 @@ class CdImage;
 // Format (docs/FIRMWARE_FORMAT.md): header with load / end address at 0x78 / 0x7C, a 256-word dictionary at 0x80, then blocks
 // of u16 length + compressed data from 0x280; each block is decoded on its own.
 bool decode_pgm(const std::vector<uint8_t> &file, std::vector<uint8_t> &image, uint32_t &load, std::string &err);
+// Write a settings EEPROM image atomically (temp file + replace), with UTF-8 paths on every platform.
+bool write_eeprom_file(const std::string &path, const uint8_t *data, size_t size);
 
 struct Options {
     uint32_t cpu_hz = 28000000;     // SCI BRR = 27 for 31.25 kbaud needs 28 MHz
@@ -37,7 +40,7 @@ struct Options {
     bool     idle_skip = true;      // time in the kernel's idle loop passes without running it (up to the next event): the same machine,
                                     // far less host time when the firmware waits (disk loads, mostly waiting); docs/FINDINGS.md section 29
     unsigned unmapped_pages_logged = 64;
-    std::string eeprom_path;        // the settings EEPROM (4 KB), loaded at start and written by save_eeprom(); empty: blank, not kept
+    std::string eeprom_path;        // the settings EEPROM (4 KB, UTF-8 path), loaded at start and written by save_eeprom(); empty: blank, not kept
     unsigned sample_ram_mb = 128;   // SIMMs on top of the 4 MB on the board: 0, 8, 16, 32, 64 (a pair of 4 .. 32 MB modules) or 128
     bool     sound = true;          // keep the SWP30B's output for audio_take(); the chip always runs (the firmware times delays with its sample counter)
 };
@@ -70,8 +73,14 @@ public:
 
     const rs7000lcd::Sed1335 &lcd() const;
     rs7000lcd::Frame lcd_frame() const;     // the SED1335 output (1 byte per pixel)
-    bool save_eeprom() const;       // to Options::eeprom_path
+    static constexpr size_t kEepromSize = 4096;
+    bool save_eeprom() const;       // to Options::eeprom_path; clears eeprom_dirty() on success
+    bool eeprom_dirty() const;      // written since load / eeprom_clean() / save_eeprom()
+    void eeprom_clean();
+    bool eeprom_busy() const;       // I2C transaction in progress
+    uint64_t eeprom_writes() const; // monotonic count of EEPROM byte changes
     std::vector<uint8_t> &eeprom_data();   // the 4 KB settings EEPROM (load before reset() / save any time)
+    const std::vector<uint8_t> &eeprom_data() const;
     // Last word written to a panel output latch, by address bits 23-20: 0xB = 0xB80000 (button LEDs, active low, bit n = key n [?]), 0xF = 0xF00000, 6 = 0x600000.
     uint16_t latch(int index) const;
     // Floppy: a raw sector image (1440 / 720 / 1200 / 1232 KB).  insert_disk returns false for an unknown size.

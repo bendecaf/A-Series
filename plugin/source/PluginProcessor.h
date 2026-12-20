@@ -19,6 +19,8 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -28,6 +30,7 @@
 
 #include "AdcIn.h"
 #include "DacModel.h"
+#include "EepromSync.h"
 #include "EncMidi.h"
 #include "Media.h"
 
@@ -204,6 +207,8 @@ private:
     void save_settings();
     void attach_media(Engine& e);
     void floppy_back(Engine& e, bool force, bool sync = false); // a written floppy back into its file (thread running the machine)
+    void capture_eeprom(Engine& e, bool force);        // wait-free EEPROM snapshot (skips mid-I2C writes unless force)
+    void flush_eeprom(bool force);                     // write pending EEPROM snapshot to disk (non-audio threads only)
     juce::String open_made(const juce::File& f);       // open_file for a zip or another file
     void open_internal();                              // INTERNAL found (or made) and locked for this instance (boot thread)
     bool take_internal(int n);
@@ -267,6 +272,9 @@ private:
     std::mutex events_m_;
     PanelOut out_;
     mutable std::mutex out_m_;
+
+    EepromSync eeprom_sync_;
+    bool eeprom_write_failed_ = false;                 // guarded by EepromSync::flush() serialization
 
     double host_rate_ = 44100;
     // the output DAC model (Settings::dac_model): designed for the host's rate in prepareToPlay, run by the audio thread; the main
