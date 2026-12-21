@@ -142,6 +142,7 @@ public:
 
 private:
     void timerCallback() override;
+    int state_gen_ = 0;                                 // the Processor's state_gen this window has taken
     // the editor in its own window, as RS7007's Piano Roll: drawn at the panel's scale times Size, its size kept in its own units
     void editor_show(bool on);
     void editor_keep_geometry();

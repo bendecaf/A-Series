@@ -143,6 +143,7 @@ public:
     std::vector<PanelEvent> take_events();
     void pull(PanelOut& out, uint32_t have_seq) const;  // copies what changed
     std::atomic<double> master_vol{0.7}, rec_vol{0.5};  // the panel's knobs (saved with the project)
+    std::atomic<int> state_gen{0};                      // counts the project states loaded (an open editor looks at it)
     std::atomic<int> editor_width{0};                   // the window's width (saved with the project)
 
     // ---- the disks (the file browser's FILES and DRIVES pages; every one keeps what the A4000 writes to it)

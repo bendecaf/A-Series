@@ -620,6 +620,7 @@ void SettingsPanel::resized()
 
 Editor::Editor(Processor& p) : AudioProcessorEditor(p), proc(p), panel(p)
 {
+    state_gen_ = proc.state_gen.load();
     lnf.setColourScheme(juce::LookAndFeel_V4::getDarkColourScheme());
     setLookAndFeel(&lnf);
     addAndMakeVisible(panel);
@@ -643,6 +644,13 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), proc(p), panel(p)
 // with yabridge, when the display gives no v-blank to paint on).
 void Editor::timerCallback()
 {
+    if (state_gen_ != proc.state_gen.load()) {   // a project's state came after this window was made (Reaper does that): its width now
+        state_gen_ = proc.state_gen.load();
+        const int w = proc.editor_width.load();
+        const double aspect = double(PanelView::kVbW) / double(PanelView::kVbH);
+        if (w >= 900 && w <= 3200 && std::abs(w - panel.getWidth()) > 1) setSize(w, int(std::lround(w / aspect)));
+        editor_rescale();
+    }
     if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
     for (EditorWindow* w : {editor_win.get(), settings_win.get()})   // (the editor's and Settings' own windows too)
         if (w && w->isVisible())
@@ -751,13 +759,14 @@ void Editor::editor_rescale()
 
 void Editor::resized()
 {
+    const bool real = isShowing() && getWidth() >= 900;   // (a host that folds the view up as it closes it must not be remembered)
     // The panel keeps the artwork's proportions and sits at the top; if the host gives the window another shape (it can: a window size kept
     // from an earlier session, another display scale) the rest is this editor's own colour, not the host's white.
     const double aspect = double(PanelView::kVbW) / double(PanelView::kVbH);
     const bool fits = getHeight() + 1 >= int(std::lround(getWidth() / aspect));   // (a pixel of rounding is no mismatch)
     const int w = std::max(1, fits ? getWidth() : int(std::floor(getHeight() * aspect)));
     panel.setBounds(0, 0, w, std::min(getHeight(), int(std::lround(w / aspect))));
-    proc.editor_width = w;
+    if (real) proc.editor_width = w;
     editor_rescale();
 }
 

@@ -1287,8 +1287,8 @@ struct EditorView::Impl {
                 }
             }
         }
-        if (tab == "Wave" && z.bank.empty()) {
-            // the wave, read from the sampler the first time the tab is shown
+        if (tab == "Wave") {
+            // the wave, read from the sampler the first time the tab is shown (a sample in a bank too: its points are the bank's where the bank sets them)
             const int ws = model.wave_state(z.sample);
             if (ws == 0) model.load_wave(z.sample);
             if (ws == 3) {
@@ -1299,9 +1299,9 @@ struct EditorView::Impl {
                 static std::map<std::string, WaveView::Range> ranges;
                 static bool snap = true;
                 auto find = [&](int p2) -> const SampleParam& { for (const auto& q : ed::sample_params()) if (q.p2 == p2 && q.sub < 0) return q; return ed::sample_params().front(); };
-                const auto& blk = sit->second.block;
-                int64_t pts[4] = {EditorModel::read_param(find(13), blk), EditorModel::read_param(find(16), blk), EditorModel::read_param(find(18), blk), EditorModel::read_param(find(15), blk)};
-                auto wv = std::make_unique<WaveView>(model, z.sample, pts, EditorModel::read_param(find(12), blk) != 0, model.sample_rate_of(z.sample), ranges[z.sample], snap);
+                auto cur = [&](int p2) { int v = 0; model.current_param(z, find(p2), v); return v; };
+                int64_t pts[4] = {cur(13), cur(16), cur(18), cur(15)};
+                auto wv = std::make_unique<WaveView>(model, z.sample, pts, cur(12) != 0, model.sample_rate_of(z.sample), ranges[z.sample], snap);
                 wv->on_set = [this, z, find](int which, int64_t v) {
                     static const int p2s[4] = {13, 16, 18, 15};
                     model.set_param(z, find(p2s[which]), int(v));

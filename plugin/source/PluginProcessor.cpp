@@ -2117,14 +2117,14 @@ void Processor::setStateInformation(const void* data, int size)
     auto finite_unit = [](double v, double def) { return std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : def; };
     master_vol = finite_unit(double(t.getProperty("master", 0.7)), 0.7);
     rec_vol = finite_unit(double(t.getProperty("rec", 0.5)), 0.5);
-    editor_width = int(t.getProperty("width", 0));
+    editor_width = int(t.getProperty("width", editor_width.load()));   // (what a project does not say stays as it is: the sizes last used)
     editor_on = bool(t.getProperty("editor", false));
     ed_x = int(t.getProperty("ed_x", -1));
     ed_y = int(t.getProperty("ed_y", -1));
-    ed_w = int(t.getProperty("ed_w", 1200));
-    ed_h = int(t.getProperty("ed_h", 760));
-    ed_size = int(t.getProperty("ed_size", 100));
-    set_size = int(t.getProperty("set_size", 0));
+    ed_w = int(t.getProperty("ed_w", ed_w.load()));
+    ed_h = int(t.getProperty("ed_h", ed_h.load()));
+    ed_size = int(t.getProperty("ed_size", ed_size.load()));
+    set_size = int(t.getProperty("set_size", set_size.load()));
     set_look(false, {int(t.getProperty("lcd_contrast", 50)), int(t.getProperty("lcd_hue", 0)), bool(t.getProperty("lcd_inv", false))});
     set_look(true, {int(t.getProperty("fb_contrast", 50)), int(t.getProperty("fb_hue", 100)), bool(t.getProperty("fb_inv", true))});
     multi_out = bool(t.getProperty("multi_out", false));
@@ -2233,6 +2233,7 @@ void Processor::setStateInformation(const void* data, int size)
         }
     }
 
+    state_gen++;                                        // (an editor that is open already takes the sizes now: Editor::timerCallback)
     ui_state_seq_++;
     start_boot();
 }

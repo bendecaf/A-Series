@@ -94,6 +94,7 @@ public:
     std::vector<Zone> zones(const std::string& prog_no);   // (lock m)
     bool bank_enabled(const Bank* b, int p2) const;
     static int read_param(const SampleParam& p, const std::vector<uint8_t>& block);
+    bool current_param(const Zone& z, const SampleParam& p, int& out);   // the value the zone has now (the bank's when it overrides)
     static std::string pkey(const std::vector<int>& P);
 
     // ---- what the view asks for (message thread); each runs as a job ----
@@ -193,7 +194,6 @@ private:
     std::vector<int> read_fx_params(const std::string& prog_no, int e, int type, std::vector<bool>* have);
     void read_program_params_job(const std::string& prog_no);
     void set_param_now(const Zone& z, const SampleParam& p, int v);
-    bool current_param(const Zone& z, const SampleParam& p, int& out);   // the value the zone has now (the bank's when it overrides)
     void set_prog_param_now(const std::string& prog_no, const std::vector<int>& P, int value, int size);
     void set_fx_param_now(const std::string& prog_no, int e, int k, int value);
     void record(const std::string& label, const std::string& key, std::function<void()> undo, std::function<void()> redo);
