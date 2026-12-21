@@ -818,6 +818,212 @@ void test_settings_panel_isolation_and_layout(const juce::File& fw_dir)
     check_layout(560, false);
 }
 
+void test_library_folder_settings(const juce::File& fw_dir, const juce::File& work_dir)
+{
+    const juce::File lib_legacy = work_dir.getChildFile("lib_legacy");
+    const juce::File lib_fallback = work_dir.getChildFile("lib_fallback");
+    const juce::File lib_new = work_dir.getChildFile("lib_new");
+    const juce::File lib_ext = work_dir.getChildFile("lib_ext");
+    const juce::File scsi_staged = work_dir.getChildFile("scsi_staged");
+    lib_legacy.createDirectory();
+    lib_fallback.createDirectory();
+    lib_new.createDirectory();
+    lib_ext.createDirectory();
+    scsi_staged.createDirectory();
+    // Seed files so lib_legacy row 0 ("same.wav") collides with lib_new row 1 ("a_first.wav" is row 0).
+    lib_legacy.getChildFile("same.wav").replaceWithData("RIFF", 4);
+    lib_new.getChildFile("a_first.wav").replaceWithData("RIFF", 4);
+    lib_new.getChildFile("same.wav").replaceWithData("RIFF", 4);
+    lib_ext.getChildFile("ext_only.wav").replaceWithData("RIFF", 4);
+
+    auto write_legacy_settings = [&](const char* key, const juce::String& val) {
+        const juce::File sf = aseries::Processor::settings_dir().getChildFile("A-Series.settings");
+        sf.deleteFile();
+        juce::PropertiesFile::Options o;
+        o.applicationName = "A-Series";
+        o.filenameSuffix = "settings";
+        o.folderName = "A-Series";
+        o.osxLibrarySubFolder = "Application Support";
+        juce::PropertiesFile pf(sf, o);
+        pf.setValue("fw_folder", fw_dir.getFullPathName());
+        pf.setValue("turbo_boot", false);
+        pf.setValue("a5000", false);
+        pf.setValue("simm", 0);
+        pf.setValue(key, val);
+        pf.saveIfNeeded();
+    };
+
+    // 1. Pre-m47 migration: image_folder / floppy_folder and browse_folder migrate when "library" is absent.
+    write_legacy_settings("image_folder", lib_fallback.getFullPathName());
+    {
+        aseries::Processor p_img;
+        check(p_img.settings().library == lib_fallback.getFullPathName(),
+              "legacy image_folder migrates when library and browse_folder are absent");
+    }
+    write_legacy_settings("floppy_folder", lib_fallback.getFullPathName());
+    {
+        aseries::Processor p_flp;
+        check(p_flp.settings().library == lib_fallback.getFullPathName(),
+              "legacy floppy_folder migrates when library/browse_folder/image_folder are absent");
+    }
+    write_legacy_settings("browse_folder", lib_legacy.getFullPathName());
+
+    aseries::Processor proc;
+    check(wait_until([&] { return proc.running(); }), "library test instance boots cleanly");
+    check(proc.settings().library == lib_legacy.getFullPathName(),
+          "legacy browse_folder migrates when library key is absent");
+
+    aseries::SettingsPanel panel(proc);
+    aseries::PanelView front_panel(proc);
+    front_panel.setBounds(0, 0, 900, 185);
+    front_panel.sync_from_processor();
+    auto paint_panel = [&] {
+        juce::Image img(juce::Image::ARGB, 900, 185, true);
+        juce::Graphics g(img);
+        front_panel.paint(g);
+    };
+    paint_panel();
+
+    auto* lib_path = dynamic_cast<juce::Label*>(find_id(panel, "library_folder_path"));
+    auto* lib_clear = dynamic_cast<juce::TextButton*>(find_id(panel, "library_folder_clear"));
+    auto* scsi_path = dynamic_cast<juce::Label*>(find_id(panel, "scsi_folder_path"));
+    check(lib_path && lib_clear && scsi_path, "library folder Settings controls exist");
+    if (!lib_path || !lib_clear || !scsi_path) return;
+    check(bool(lib_clear->onClick), "library folder Clear button has synchronous onClick handler");
+
+    check(lib_path->getText() == lib_legacy.getFullPathName(),
+          "SettingsPanel initially displays migrated library folder");
+    check(front_panel.browser_path() == "/lib_legacy" && front_panel.browser_selected_label() == "same.wav",
+          "PanelView initially shows migrated library folder at row 0");
+
+    // Prepare live audio stream across 48 kHz and 192 kHz to verify zero restarts or non-finite output.
+    auto check_live_audio = [&](double rate, int bs, const char* tag) {
+        proc.prepareToPlay(rate, bs);
+        juce::AudioBuffer<float> buf(2, bs);
+        juce::MidiBuffer midi;
+        bool ok = true;
+        for (int b = 0; b < 4; ++b) {
+            buf.clear();
+            midi.clear();
+            proc.processBlock(buf, midi);
+            if (buf.hasBeenCleared()) ok = false;
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < bs; ++i)
+                    if (!std::isfinite(buf.getSample(c, i))) ok = false;
+        }
+        check(ok, std::string("live processBlock stays finite and active during ") + tag);
+    };
+    check_live_audio(48000.0, 256, "initial library state (48 kHz)");
+
+    // Guard check: empty path for row 0 (Firmware folder) must be a no-op.
+    const uint64_t gen_before = proc.engine_gen();
+    panel.apply_folder_choice(0, {});
+    check(proc.settings().fw_folder == fw_dir.getFullPathName() && proc.engine_gen() == gen_before,
+          "apply_folder_choice(0, empty) is a safe no-op");
+
+    // Stage an unapplied SCSI folder edit to ensure Library folder saves do not commit it or restart.
+    panel.apply_folder_choice(2, scsi_staged.getFullPathName());
+    check(proc.settings().scsi_folder.isEmpty() && scsi_path->getText() == scsi_staged.getFullPathName(),
+          "SCSI folder choice stays staged until Apply folders and restart");
+
+    // 2. Changing Library folder in Settings persists immediately (no restart, survives reopen & reload, syncs PanelView).
+    panel.apply_folder_choice(1, lib_new.getFullPathName());
+    check_live_audio(48000.0, 256, "Library folder change (48 kHz)");
+    check(proc.settings().library == lib_new.getFullPathName(),
+          "changing Library folder saves immediately to Processor settings");
+    check(lib_path->getText() == lib_new.getFullPathName(),
+          "Library folder label updates immediately");
+    check(proc.engine_gen() == gen_before,
+          "changing Library folder does not restart the sampler");
+    check(proc.settings().scsi_folder.isEmpty() && scsi_path->getText() == scsi_staged.getFullPathName(),
+          "changing Library folder preserves unapplied SCSI folder edit");
+
+    // Paint PanelView even before sync_from_processor() runs (exercises fold_path() const guard), then sync and check row 0.
+    check(front_panel.browser_path() == "/lib_new",
+          "PanelView fold_path() stays valid before timer sync after Library change");
+    paint_panel();
+    front_panel.sync_from_processor();
+    paint_panel();
+    check(front_panel.browser_path() == "/lib_new" && front_panel.browser_selected_label() == "a_first.wav",
+          "PanelView resets to row 0 of new Library folder without jumping to colliding item name");
+
+    // Simulate closing and reopening Settings (Editor::settings_show calls panel.load()).
+    panel.load();
+    check(lib_path->getText() == lib_new.getFullPathName(),
+          "changed Library folder survives closing and reopening Settings");
+
+    // Simulate a fresh plug-in instance reading A-Series.settings from disk.
+    {
+        aseries::Processor fresh;
+        check(fresh.settings().library == lib_new.getFullPathName(),
+              "changed Library folder persists to A-Series.settings for new instances");
+    }
+
+    // 3. Clearing Library folder persists immediately and must NOT resurrect legacy browse_folder.
+    panel.apply_folder_choice(2, scsi_staged.getFullPathName());
+    lib_clear->onClick();
+    check_live_audio(192000.0, 64, "Library folder clear (192 kHz)");
+    check(proc.settings().library.isEmpty(),
+          "clearing Library folder saves empty path immediately to Processor settings");
+    check(lib_path->getText().startsWith("("),
+          "cleared Library folder shows placeholder hint");
+    check(proc.engine_gen() == gen_before,
+          "clearing Library folder does not restart the sampler");
+    check(proc.settings().scsi_folder.isEmpty() && scsi_path->getText() == scsi_staged.getFullPathName(),
+          "clearing Library folder preserves unapplied SCSI folder edit");
+
+    paint_panel();
+    front_panel.sync_from_processor();
+    paint_panel();
+    check(front_panel.browser_path().isEmpty()
+          && front_panel.browser_item_count() == 1
+          && front_panel.browser_selected_label() == "+ Choose the library folder...",
+          "PanelView switches to choose-library prompt when Library folder is cleared");
+
+    panel.load();
+    check(lib_path->getText().startsWith("("),
+          "cleared Library folder stays empty after closing and reopening Settings");
+
+    {
+        aseries::Processor fresh_cleared;
+        check(fresh_cleared.settings().library.isEmpty(),
+              "cleared Library folder stays empty across reload (does not resurrect legacy browse_folder)");
+    }
+
+    // 4. External update (e.g. front-panel "+ Library folder...") syncs open SettingsPanel and is not clobbered by edited().
+    panel.apply_folder_choice(2, scsi_staged.getFullPathName());
+    {
+        aseries::Settings ext = proc.settings();
+        ext.library = lib_ext.getFullPathName();
+        proc.set_settings(ext, false);
+    }
+    panel.sync_from_processor();
+    front_panel.sync_from_processor();
+    paint_panel();
+    check(lib_path->getText() == lib_ext.getFullPathName(),
+          "external Library folder update syncs open SettingsPanel");
+    check(scsi_path->getText() == scsi_staged.getFullPathName(),
+          "external Library folder sync preserves unapplied SCSI folder edit");
+    check(front_panel.browser_path() == "/lib_ext" && front_panel.browser_selected_label() == "ext_only.wav",
+          "PanelView syncs to externally updated Library folder");
+
+    // 5. edited() (via row 0 firmware apply) must NOT overwrite a fresher external Library folder before timer sync.
+    {
+        aseries::Settings ext2 = proc.settings();
+        ext2.library = lib_new.getFullPathName();
+        proc.set_settings(ext2, false);
+        // Deliberately do NOT call panel.sync_from_processor() yet (paths[1] still holds lib_ext).
+        const juce::File fw_dir_alt = work_dir.getChildFile("fw_alt");
+        write_synthetic_firmware(fw_dir_alt);
+        panel.apply_folder_choice(0, fw_dir_alt.getFullPathName());
+        check(wait_until([&] { return proc.running(); }), "reboot after firmware folder change completes");
+        check(proc.settings().library == lib_new.getFullPathName(),
+              "edited() preserves fresher external Library folder update");
+    }
+
+    proc.releaseResources();
+}
+
 void test_optional_live_firmware(const juce::File& real_fw_dir)
 {
     aseries::Processor a;
@@ -890,6 +1096,7 @@ int main()
         test_inline_disk_and_duplicate_track(fw_dir, work_dir);
         test_missing_dir_corrupt_and_need_firmware(fw_dir, work_dir);
         test_settings_panel_isolation_and_layout(fw_dir);
+        test_library_folder_settings(fw_dir, work_dir);
         if (const char* live_fw = std::getenv("ASERIES_TEST_FW_DIR"); live_fw && *live_fw) {
             const juce::File d(juce::String::fromUTF8(live_fw));
             if (d.isDirectory()) test_optional_live_firmware(d);

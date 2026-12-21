@@ -43,13 +43,15 @@ private:
 };
 
 // Settings (the panel's SETTINGS key), in its own window: the displays' look, the machine, the Floppy Manager, options, and the
-// folders.  Everything but the folders applies at once (the machine and the memory restart the sampler).
+// folders.  Everything but the SCSI folder drive applies at once (the machine, memory and firmware folder restart the sampler).
 class SettingsPanel : public juce::Component, private juce::Timer {
 public:
     explicit SettingsPanel(Processor& p);
     void resized() override;
     void load();                                       // all of it from the processor's settings (when the window opens)
     void refresh(bool include_state = true);           // the paths and the looks
+    void sync_from_processor();                        // pull processor status / settings (also run by the timer)
+    void apply_folder_choice(int row, const juce::String& path);   // apply a directory picked for rows[0..2]
     int content_height() const { return content_h; }
     static constexpr int kWidth = 720;                 // (its own units: the window draws it at Size)
     void show_size(int pct);                           // the Size box shows pct (a dragged window: any %)
@@ -59,6 +61,8 @@ private:
     struct Row { juce::Label name, path; juce::TextButton choose{"Choose..."}, clear{"Clear"}; };
     void timerCallback() override;
     void choose(int row);
+    void refresh_row(int row);
+    void apply_library();                              // Library folder (global, live, no restart)
     void choose_project_dir();
     void insert_floppy();
     void apply_options();                              // writeback, turbo boot, fast load, DAC model (global)
