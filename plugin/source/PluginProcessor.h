@@ -283,6 +283,7 @@ private:
     bool bypass_flush_ = false;
     std::atomic<int> rt_fade_refs_{0};
     std::atomic<bool> rt_audio_quiet_{true};
+    std::atomic<bool> writeback_{true};
     std::atomic<bool> fast_load_{true};
     std::atomic<bool> non_rt_{false};
     mutable std::mutex settings_m_;

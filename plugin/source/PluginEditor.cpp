@@ -118,7 +118,7 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
         r.path.setColour(juce::Label::outlineColourId, juce::Colour(0xFF454C5A));
         r.path.setMinimumHorizontalScale(1.0f);
         r.choose.onClick = [this, i] { choose(i); };
-        r.clear.onClick = [this, i] { paths[i].clear(); refresh(); };
+        r.clear.onClick = [this, i] { apply_folder_choice(i, {}); };
         for (juce::Component* c : {(juce::Component*)&r.name, (juce::Component*)&r.path, (juce::Component*)&r.choose, (juce::Component*)&r.clear})
             content.addAndMakeVisible(c);
     }
@@ -182,6 +182,8 @@ SettingsPanel::SettingsPanel(Processor& p) : proc(p), lcd_look(p, false), fb_loo
     project_dir_choose.setComponentID("project_dir_choose");
     project_dir_clear.setComponentID("project_dir_clear");
     dac_model.setComponentID("dac_model");
+    rows[1].path.setComponentID("library_folder_path");
+    rows[1].clear.setComponentID("library_folder_clear");
     rows[2].path.setComponentID("scsi_folder_path");
     for (juce::ToggleButton* t : {&writeback, &turbo, &fast_load, &dac_model}) { t->setColour(juce::ToggleButton::textColourId, kText); t->onClick = [this] { apply_options(); }; }
     turbo.setTooltip("The first 12 s of machine time after a restart");
@@ -243,11 +245,18 @@ Settings SettingsPanel::edited() const
 {
     Settings s = proc.settings();
     s.fw_folder = paths[0];
-    s.library = paths[1];
     s.scsi_folder = paths[2];
     s.scsi_id = scsi_id.getSelectedId() - 1;
     s.scsi_mb = kScsiMb[juce::jlimit(0, 5, scsi_size.getSelectedId() - 1)];
     return s;
+}
+
+void SettingsPanel::apply_library()
+{
+    Settings s = proc.settings();
+    if (s.library == paths[1]) return;
+    s.library = paths[1];
+    proc.set_settings(s, false);
 }
 
 void SettingsPanel::apply_options()
@@ -389,14 +398,18 @@ void SettingsPanel::load()
     timerCallback();
 }
 
+void SettingsPanel::refresh_row(int row)
+{
+    if (row < 0 || row >= 3) return;
+    rows[row].path.setText(paths[row].isEmpty() ? juce::String("(") + kRowHints[row] + ")" : paths[row], juce::dontSendNotification);
+    rows[row].path.setColour(juce::Label::textColourId, paths[row].isEmpty() ? kDim : kText);
+}
+
 void SettingsPanel::refresh(bool include_state)
 {
     lcd_look.refresh();
     fb_look.refresh();
-    for (int i = 0; i < 3; i++) {
-        rows[i].path.setText(paths[i].isEmpty() ? juce::String("(") + kRowHints[i] + ")" : paths[i], juce::dontSendNotification);
-        rows[i].path.setColour(juce::Label::textColourId, paths[i].isEmpty() ? kDim : kText);
-    }
+    for (int i = 0; i < 3; i++) refresh_row(i);
     if (include_state) refresh_state_controls(true);
 }
 
@@ -475,6 +488,21 @@ void SettingsPanel::choose_project_dir()
     });
 }
 
+void SettingsPanel::apply_folder_choice(int row, const juce::String& next)
+{
+    if (row < 0 || row >= 3) return;
+    if (row == 0 && next.isEmpty()) return;
+    const bool changed = next != paths[row];
+    paths[row] = next;
+    refresh_row(row);
+    if (row == 0 && (changed || proc.status() == Processor::Status::NeedFirmware)) {
+        proc.set_settings(edited(), true);
+        say("restarting...");
+    } else if (row == 1) {
+        apply_library();
+    }
+}
+
 void SettingsPanel::choose(int row)
 {
     chooser = std::make_unique<juce::FileChooser>(kRowNames[row], juce::File(paths[row]));
@@ -483,14 +511,7 @@ void SettingsPanel::choose(int row)
         if (!sp) return;
         const juce::File f = c.getResult();
         if (f == juce::File()) return;
-        const juce::String next = f.getFullPathName();
-        const bool changed = next != sp->paths[row];
-        sp->paths[row] = next;
-        sp->refresh();
-        if (row == 0 && (changed || sp->proc.status() == Processor::Status::NeedFirmware)) {
-            sp->proc.set_settings(sp->edited(), true);
-            sp->say("restarting...");
-        }
+        sp->apply_folder_choice(row, f.getFullPathName());
     });
 }
 
@@ -507,7 +528,9 @@ void SettingsPanel::insert_floppy()
     });
 }
 
-void SettingsPanel::timerCallback()
+void SettingsPanel::timerCallback() { sync_from_processor(); }
+
+void SettingsPanel::sync_from_processor()
 {
     if (const uint32_t seq = proc.ui_state_seq(); seq != ui_seq_seen_) {
         ui_seq_seen_ = seq;
@@ -525,7 +548,12 @@ void SettingsPanel::timerCallback()
     if (proc.cd_name().isNotEmpty()) s << "  CD-ROM: " << proc.cd_name() << ".";
     internal_info.setText(proc.internal_info() + "   " + proc.internal_file().getParentDirectory().getFullPathName(), juce::dontSendNotification);
     status.setText(s, juce::dontSendNotification);
-    const int n = proc.settings().floppy_lib.size();
+    const Settings cur = proc.settings();
+    if (cur.library != paths[1]) {
+        paths[1] = cur.library;
+        refresh_row(1);
+    }
+    const int n = cur.floppy_lib.size();
     const juce::String fl = proc.floppy_name();
     floppy_state.setText((fl.isEmpty() ? juce::String("The drive is empty") : "In the drive: " + fl) +
                              (n ? "    Library: " + juce::String(n) + (n == 1 ? " image" : " images") : juce::String()),

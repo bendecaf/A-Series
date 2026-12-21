@@ -206,8 +206,9 @@ void Processor::load_settings()
     juce::PropertiesFile pf(sf, settings_options());
     Settings s;
     s.fw_folder = pf.getValue("fw_folder");
-    s.library = pf.getValue("library");
-    if (s.library.isEmpty())                           // (before m47: the three folders of the FLOPPY, DRIVE / CD and FOLDER views)
+    if (pf.containsKey("library"))
+        s.library = pf.getValue("library");
+    else                                               // (before m47: the three folders of the FLOPPY, DRIVE / CD and FOLDER views)
         for (const char* k : {"browse_folder", "image_folder", "floppy_folder"})
             if (s.library.isEmpty()) s.library = pf.getValue(k);
     s.scsi_folder = pf.getValue("scsi_folder");
@@ -235,6 +236,7 @@ void Processor::load_settings()
     s.floppy_lib = juce::StringArray::fromLines(pf.getValue("floppy_library"));
     s.floppy_lib.removeEmptyStrings();
     dac_model_ = s.dac_model;
+    writeback_.store(s.writeback, std::memory_order_relaxed);
     fast_load_.store(s.fast_load, std::memory_order_relaxed);
     std::lock_guard<std::mutex> l(settings_m_);
     settings_ = s;
@@ -310,10 +312,16 @@ void Processor::set_settings(const Settings& s, bool reboot)
     if (s.a5000 != old.a5000) inst_a5000_ = s.a5000;
     if (s.simm != old.simm) inst_simm_ = normalize_simm_mb(s.simm);
     dac_model_ = s.dac_model;                          // (the audio thread switches at its next block)
+    writeback_.store(s.writeback, std::memory_order_relaxed);
     fast_load_.store(s.fast_load, std::memory_order_relaxed);
     save_settings();
-    // the folder drive: (re)built when its folder or id changes
-    if (s.scsi_folder != old.scsi_folder || s.scsi_id != old.scsi_id || s.scsi_mb != old.scsi_mb || !media_.folder != s.scsi_folder.isEmpty()) {
+    // the folder drive: (re)built when its folder or id changes (or on Apply folders and restart if previously unmounted)
+    bool folder_mismatch = false;
+    if (reboot) {
+        std::lock_guard<std::mutex> l(media_m_);
+        folder_mismatch = !media_.folder != s.scsi_folder.isEmpty();
+    }
+    if (s.scsi_folder != old.scsi_folder || s.scsi_id != old.scsi_id || s.scsi_mb != old.scsi_mb || folder_mismatch) {
         folder_writeback_now();
         std::shared_ptr<FolderDrive> d;
         std::string msg;
@@ -954,7 +962,7 @@ void Processor::publish(Engine& e, bool force)
 void Processor::floppy_back(Engine& e, bool force, bool sync)
 {
     const juce::File file = e.floppy_target;
-    if (file == juce::File() || !e.board->disk_dirty() || !(settings().writeback || e.floppy_made)) return;
+    if (file == juce::File() || !e.board->disk_dirty() || !(writeback_.load(std::memory_order_relaxed) || e.floppy_made)) return;
     if (!force && e.board->fdc_control() & 0x30) return;      // still busy
     std::vector<uint8_t> data = e.board->disk_image();
     e.board->disk_clean();
